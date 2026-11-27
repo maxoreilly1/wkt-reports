@@ -18,7 +18,8 @@ Quote Sent? (Yes/No dropdown): only on leads that have reached day 4 (pre-filled
   - Booked / Not interested / Do not contact / Quote Sent? = Yes: next morning the lead drops off the
     tab AND its email(s) are moved to Deleted Items in Outlook (needs Mail.ReadWrite permission;
     without it the row still drops off and a warning is printed).
-  - No answer / Callback requested: stays until day 4.
+  - No answer: the lead stays, but the Outcome is cleared every morning so it gets called again.
+  - Callback requested: stays, and the Outcome is kept, until day 4.
   - Moving the email out of the Outlook folder by hand also removes the lead next morning.
 """
 import os
@@ -260,8 +261,11 @@ def main():
             continue
         days = (now.date() - p["received"].date()).days
         quote = (st.get("quote") or "No") if days >= DAYS else ""
+        outcome = st.get("outcome", "")
+        if outcome.lower() == "no answer":
+            outcome = ""                                  # cleared each run so the lead gets called again today
         table.append([days, p["name"], p["phone"], p["email"], p["address"], p["service"], p["notes"],
-                      st.get("outcome", ""), quote, ",".join(p["ids"])])
+                      outcome, quote, ",".join(p["ids"])])
 
     print(f"{len(leads)} unanswered lead(s) from day 0 to day {DAYS}, {len(done)} dealt with, "
           f"{len(table)} on the tab")

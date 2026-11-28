@@ -5,7 +5,7 @@ Copy unanswered inbound leads from Outlook into the Google Sheet, every morning.
     ~/venv/bin/python inbound_leads.py --test     # print what it would write, change nothing
 
 Reads the admin@ folder "New Leads - No Answer to Call" (wherever it sits in the mailbox), keeps
-emails received in the last 5 days (day 0 = today ... day 4), and rewrites columns A:J of the tab
+emails received since START (ignores anything older), and rewrites columns A:J of the tab
 "Inbound Leads (last 5 days, no contact)":
     Days Since Received | Client Name | Phone | Email | Address | Service Requested | Enquiry Notes |
     Outcome | Quote Sent? | Lead ID (hidden)
@@ -19,7 +19,8 @@ Quote Sent? (Yes/No dropdown): only on leads that have reached day 4 (pre-filled
     tab AND its email(s) are moved to Deleted Items in Outlook (needs Mail.ReadWrite permission;
     without it the row still drops off and a warning is printed).
   - No answer: the lead stays, but the Outcome is cleared every morning so it gets called again.
-  - Callback requested: stays, and the Outcome is kept, until day 4.
+  - Callback requested: stays, and the Outcome is kept.
+  - From day 4 a lead stays on the tab (however old) until it is finished as above.
   - Moving the email out of the Outlook folder by hand also removes the lead next morning.
 """
 import os
@@ -44,7 +45,9 @@ FOLDER = os.getenv("NO_ANSWER_FOLDER", "New Leads - No Answer to Call")
 SHEET_ID = os.getenv("SHEET_ID", "1ZYlZqqL2fNN1--t282adwLe1vnUfaEUIOjsaQDViWjU")
 TAB = "Inbound Leads (last 5 days, no contact)"
 OLD_TABS = ["Inbound Leads (last 7 days, no contact)"]                       # renamed to TAB on first run
-DAYS = 4                                                                     # day 0 to day 4 = 5 days
+DAYS = 4                                                                     # Quote Sent? appears on day 4
+LOOKBACK = 60                                                                # never look further back than this
+START = datetime(2026, 11, 20).date()                                        # ignore older emails in the folder
 STATE = os.path.join(HERE, "inbound_outcomes.json")
 GRAPH = "https://graph.microsoft.com/v1.0"
 BNE = timezone(timedelta(hours=10))                                          # Brisbane, no DST
@@ -153,7 +156,7 @@ def parse(body):
 
 def fetch(token):
     fid = find_folder(token)
-    first_day = datetime.now(BNE).date() - timedelta(days=DAYS)               # midnight Brisbane, day 4
+    first_day = max(START, datetime.now(BNE).date() - timedelta(days=LOOKBACK))
     since = datetime(first_day.year, first_day.month, first_day.day, tzinfo=BNE).astimezone(
         timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     url = f"{GRAPH}/users/{MAILBOX}/mailFolders/{fid}/messages"
@@ -267,7 +270,7 @@ def main():
         table.append([days, p["name"], p["phone"], p["email"], p["address"], p["service"], p["notes"],
                       outcome, quote, ",".join(p["ids"])])
 
-    print(f"{len(leads)} unanswered lead(s) from day 0 to day {DAYS}, {len(done)} dealt with, "
+    print(f"{len(leads)} unanswered lead(s) since {START}, {len(done)} dealt with, "
           f"{len(table)} on the tab")
     if test:
         for r in table:

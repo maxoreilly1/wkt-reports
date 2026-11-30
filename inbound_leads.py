@@ -2,7 +2,9 @@
 Copy unanswered inbound leads from Outlook into the Google Sheet, every morning.
 
     ~/venv/bin/python inbound_leads.py            # update the sheet
-    ~/venv/bin/python inbound_leads.py --test     # print what it would write, change nothing
+    ~/venv/bin/python inbound_leads.py --daily    # 6:10am: also clears finished leads and No answer
+    ~/venv/bin/python inbound_leads.py            # hourly: adds new leads only, keeps every Outcome
+    ~/venv/bin/python inbound_leads.py --test     # print what it would write, change nothing (add --daily to preview the morning run)
 
 Reads the admin@ folder "New Leads - No Answer to Call" (wherever it sits in the mailbox), keeps
 emails received since START (ignores anything older), and rewrites columns A:J of the tab
@@ -227,16 +229,17 @@ def finished(st):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--test", action="store_true")
-    test = ap.parse_args().test
+    ap.add_argument("--daily", action="store_true", help="morning run: remove finished leads, clear No answer")
+    args = ap.parse_args()
+    test, daily = args.test, args.daily
 
     token = graph_token()
     leads = fetch(token)
     state = load_state()
     now = datetime.now(BNE)
 
-    sh = ws = None
-    if not test:
-        sh, ws = open_tab()
+    sh, ws = open_tab()
+    if ws:
         # remember outcomes / quote answers typed into the sheet since the last run (found by header name)
         rows = ws.get_values("A:J")
         if rows:
@@ -259,18 +262,18 @@ def main():
     table, done = [], []
     for p in leads:
         st = next((state[i] for i in p["ids"] if i in state), {})
-        if finished(st):
+        if daily and finished(st):
             done.append(p)
             continue
         days = (now.date() - p["received"].date()).days
         quote = (st.get("quote") or "No") if days >= DAYS else ""
         outcome = st.get("outcome", "")
-        if outcome.lower() == "no answer":
+        if daily and outcome.lower() == "no answer":
             outcome = ""                                  # cleared each run so the lead gets called again today
         table.append([days, p["name"], p["phone"], p["email"], p["address"], p["service"], p["notes"],
                       outcome, quote, ",".join(p["ids"])])
 
-    print(f"{len(leads)} unanswered lead(s) since {START}, {len(done)} dealt with, "
+    print(f"[{'daily' if daily else 'hourly'}] {len(leads)} unanswered lead(s) since {START}, {len(done)} removed, "
           f"{len(table)} on the tab")
     if test:
         for r in table:

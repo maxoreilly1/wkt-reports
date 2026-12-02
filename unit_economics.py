@@ -27,10 +27,11 @@ Definitions
   Reached %    reached / leads.
   Conversion   booked reached leads / reached leads.
   CAC          CPL / throughput.
-  ASP          first earned sale per booked lead, ex GST.
+  ASP (<30d)   earned sales ex GST within 30 days of the lead (1 day grace before), averaged over
+               booked leads with a sale.
   GM           Xero P&L gross profit / income for that month (tech wages are in cost of sales from
                May 2026). Months without a figure (e.g. the current month) use the latest one.
-  GP           ASP x GM (first job only).   GP:CAC = GP / CAC.
+  GP           ASP (<30d) x GM.   GP:CAC = GP / CAC.
   Retention    lifetime retention of the cohort due that month, recomputed every run. The current
                month uses last month.
   LTGP         (average spend ex GST in the 12 months from the customer's first job x GM)
@@ -90,7 +91,7 @@ BNE                = timezone(timedelta(hours=10))
 
 TAB = "Unit Economics"
 HEADER = ["Period", "Channel", "Spend", "Leads", "CPL", "Booked", "Throughput", "Reached", "Reached %",
-          "Booked (reached)", "Conversion", "CAC", "ASP (first purchase)", "ASP (per year)", "GM", "GP", "GP:CAC",
+          "Booked (reached)", "Conversion", "CAC", "ASP (<30 days)", "ASP (per year)", "GM", "GP", "GP:CAC",
           "Lifetime retention", "LTGP", "LTGP:CAC", "Revenue ex GST", "Net profit", "Tech utilisation",
           f"% tech-days > ${DAY_REVENUE_TARGET:,}", "Unrecovered debt %"]
 FMT = [None, None, "$", "n", "$", "n", "2", "n", "%", "n", "2", "$", "$", "$", "%", "$", "1", "%", "$", "1",
@@ -448,9 +449,16 @@ def mark_reached(eps, by_phone, replies, names_by_co):
 
 
 def add_year_value(eps, jobs_by_co):
-    """ep['year_value']: earned sales ex GST in the 12 months from the first earned job."""
+    """ep['value30']: earned sales ex GST within 30 days of the lead.
+    ep['year_value']: earned sales ex GST in the 12 months from the first earned job."""
     when = {j[2]: j[0] for jobs in jobs_by_co.values() for j in jobs}
     for ep in eps:
+        lo = ep["start"] - timedelta(days=wr.BOOK_GRACE_BEFORE_DAYS)
+        hi = ep["start"] + timedelta(days=wr.BOOK_WINDOW_DAYS)
+        jobs = {uuid: v for cu in ep["companies"] for d, v, uuid, earned in jobs_by_co.get(cu, [])
+                if earned and lo <= d <= hi}
+        v30 = sum(jobs.values())
+        ep["value30"] = v30 / GST if v30 > 0 else None
         fd = when.get(ep.get("first_job"))
         if not fd:
             ep["year_value"] = None
@@ -533,7 +541,7 @@ def row(label, ch, eps, spend, frm, to, gm, ret, tech, invoices, net):
         reached, rb = len(rp), sum(1 for e in rp if e["booked"])
         conv = rb / reached if reached else None
         rpct = reached / leads if leads else None
-    vals = [e["first_value"] / GST for e in pool if e["booked"] and e["first_value"] is not None]
+    vals = [e["value30"] for e in pool if e["booked"] and e.get("value30") is not None]
     asp = sum(vals) / len(vals) if vals else None
     cpl = sp / leads if sp is not None and leads else None
     thru = booked / leads if leads else None

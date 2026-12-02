@@ -3,39 +3,39 @@ WKT Unit Economics sheet
 ========================
 Rewrites one tab ("Unit Economics") in the WKT Unit Economics Google Sheet on every run.
 Everything is recomputed from scratch, so lifetime retention (and LTGP) for older months keeps
-rising as late returns land. Sections, top to bottom: monthly, weekly, daily (per channel:
-Facebook, Google, Total), then techs weekly.
+rising as late returns land. Sections, newest first: monthly, weekly (Sat-Fri), daily (last 60
+days). Each period has a Facebook, Google and Total row; tech metrics are on the Total row.
 
 Run (from ~/wkt-reports):
     ~/venv/bin/python unit_economics.py                   # pull everything, rewrite the sheet
     ~/venv/bin/python unit_economics.py --test            # print, change nothing
     ~/venv/bin/python unit_economics.py --xero-code CODE  # one-off: swap a Xero auth code for tokens
 
-Lead, booking, retention and utilisation rules are imported from weekly_report.py (one source of truth).
+Lead, booking, retention and utilisation rules come from weekly_report.py (one source of truth).
 
 Definitions
-  Spend        Meta Ads + Google Ads APIs, by day (ex GST).
+  Spend        Facebook: Meta Ads API. Google: the "WKT Google Ads Spend" sheet, written daily by a
+               Google Ads script. Both by day, ex GST.
   Leads        lead emails in admin@ (weekly_report rules), repeat enquiries within 30 days merged.
   CPL          spend / leads.
   Booked       job on the calendar (or Completed) within 30 days of the lead.
   Throughput   booked / leads.
-  Reached      lead had a connected RingCentral call (either direction, >= REACHED_MIN_SECS) with
-               their number, from 1 day before to 30 days after the lead.
+  Reached      lead had a connected RingCentral call (either direction, >= 45s) with their number,
+               from 1 day before to 30 days after the lead.
   Conversion   booked reached leads / reached leads.
   CAC          CPL / throughput.
   ASP          first earned sale per booked lead, ex GST.
-  GP           ASP x GM (gross profit per customer on the first job).
-  GM           Xero P&L gross profit / income for that month. Before TECH_WAGES_IN_COS_FROM, tech
-               wages + super sat outside cost of sales, so they're taken from Xero pay runs (techs in
-               TECH_PAYROLL_NAMES, pro-rated by day) and subtracted. Months without a figure (e.g. the
-               current month) use the latest month that has one.
+  GM           Xero P&L gross profit / income for that month (tech wages are in cost of sales from
+               May 2026). Months without a figure (e.g. the current month) use the latest one.
+  GP           ASP x GM.
   Retention    lifetime retention of the cohort due that month, recomputed every run. The current
                month uses last month.
   LTGP         GP / (1 - lifetime retention).
-  Utilisation  weekly_report rules: Sat-Fri weeks, 8h per tech per working day, booked job time plus
-               gaps <= 1h. A tech only counts in a week they worked.
-  $1,500 days  each tech-day is one event. Worked day = tech has anything on the calendar or completed
-               a job that day. Hit = jobs they completed that day total > $1,500 ex GST.
+  Tech util    booked hours / (8h x working days), booked hours per weekly_report rules (job time
+               plus gaps <= 1h). A tech counts as available for every working day of any Sat-Fri
+               week they worked. Can exceed 100%.
+  Tech $1,500  % of tech-days worked where the jobs that tech completed that day total > $1,500
+               ex GST. Each tech-day is one event. Worked = anything on the calendar or a completion.
 """
 import os
 import sys
@@ -50,7 +50,7 @@ import requests
 HERE = os.path.dirname(os.path.abspath(__file__))
 try:
     from dotenv import load_dotenv
-    load_dotenv(os.path.join(HERE, ".env"))                                  # SM8, Microsoft, ads, Xero
+    load_dotenv(os.path.join(HERE, ".env"))                                  # SM8, Microsoft, Meta, Xero
     load_dotenv(os.path.join(HERE, "..", "wkt-retention", ".env"))           # RingCentral, Google key
 except ImportError:
     pass
@@ -59,6 +59,7 @@ import weekly_report as wr                                                   # n
 
 # ── Settings ──────────────────────────────────────────────────────────────────
 SHEET_ID           = os.getenv("UE_SHEET_ID")
+GOOGLE_SPEND_SHEET = os.getenv("GOOGLE_SPEND_SHEET_ID", "1fpSD_GA49S7PYyzQrDH85pjFBarcBDPrIggqHwA9XV0")
 START              = date.fromisoformat(os.getenv("UE_START", "2026-05-01")).replace(day=1)
 SPEND_FROM         = wr.week_start(START)        # first week may start before START
 DAILY_DAYS         = 60
@@ -72,24 +73,14 @@ RC_SERVER          = os.getenv("RC_SERVER_URL", "https://platform.ringcentral.co
 RC_CACHE           = os.path.join(HERE, "rc_calls_cache.json")
 XERO_TOKENS        = os.path.join(HERE, "xero_tokens.json")
 XERO_REDIRECT      = os.getenv("XERO_REDIRECT_URI", "https://localhost")
-XERO_SCOPES        = os.getenv("XERO_SCOPES", "offline_access accounting.reports.profitandloss.read "
-                                              "payroll.payruns.read payroll.payslip.read")
-TECH_WAGES_IN_COS_FROM = (2026, 10)              # from this month Xero cost of sales includes tech wages
-# names exactly as they appear on Xero payslips (Xero spells Hayden "Johnson", Archie "Erchambald")
-TECH_PAYROLL_NAMES = ["Sam Dickinson", "Dominic Richardson", "Greg Edwards", "Ethan McDougall",
-                      "Hayden Johnson", "Erchambald Organon"]
+XERO_SCOPES        = os.getenv("XERO_SCOPES", "offline_access accounting.reports.profitandloss.read")
 BNE                = timezone(timedelta(hours=10))
 
 TAB = "Unit Economics"
-UE_HEADER = ["Period", "Channel", "Spend", "Leads", "CPL", "Booked", "Throughput", "Reached",
-             "Booked (reached)", "Conversion", "CAC", "ASP ex GST", "GM", "GP", "Lifetime retention", "LTGP",
-             "LTGP:CAC"]
-UE_FMT = [None, None, "$#,##0", "0", "$#,##0", "0", "0.00", "0", "0", "0.00", "$#,##0", "$#,##0",
-          "0%", "$#,##0", "0%", "$#,##0", "0.0"]
-TECH_HEADER = ["Week", "Tech", "Booked h", "Available h", "Utilisation", "Days worked",
-               f"Days > ${DAY_REVENUE_TARGET:,}", f"% days > ${DAY_REVENUE_TARGET:,}"]
-TECH_FMT = [None, None, "0.0", "0", "0%", "0", "0", "0%"]
-
+HEADER = ["Period", "Channel", "Spend", "Leads", "CPL", "Booked", "Throughput", "Reached",
+          "Booked (reached)", "Conversion", "CAC", "ASP ex GST", "GM", "GP", "Lifetime retention", "LTGP",
+          "LTGP:CAC", "Tech utilisation", f"% tech-days > ${DAY_REVENUE_TARGET:,}"]
+FMT = [None, None, "$", "n", "$", "n", "2", "n", "n", "2", "$", "$", "%", "$", "%", "$", "1", "%", "%"]
 
 WARNINGS = []
 
@@ -97,6 +88,18 @@ WARNINGS = []
 def warn(msg):
     WARNINGS.append(msg)
     print(f"WARNING: {msg}")
+
+
+# ── Google Sheets access ──────────────────────────────────────────────────────
+def gclient():
+    import gspread
+    creds = os.getenv("GSHEET_CREDS", "gcp-service-account.json")
+    if not os.path.isabs(creds):
+        for base in (os.path.join(HERE, "..", "wkt-retention"), HERE):
+            if os.path.exists(os.path.join(base, creds)):
+                creds = os.path.join(base, creds)
+                break
+    return gspread.service_account(filename=creds)
 
 
 # ── Ad spend ──────────────────────────────────────────────────────────────────
@@ -124,37 +127,30 @@ def meta_spend(since, until):
     return out
 
 
-def google_spend(since, until):
-    need = ["GOOGLE_ADS_DEVELOPER_TOKEN", "GOOGLE_ADS_CLIENT_ID", "GOOGLE_ADS_CLIENT_SECRET",
-            "GOOGLE_ADS_REFRESH_TOKEN", "GOOGLE_ADS_CUSTOMER_ID"]
-    missing = [k for k in need if not os.getenv(k)]
-    if missing:
-        warn(f"{', '.join(missing)} not set - Google spend left blank")
+def google_spend(gc, since, until):
+    """Daily Google Ads cost from the sheet the Google Ads script rewrites every morning."""
+    print("Reading Google Ads spend sheet...")
+    try:
+        rows = gc.open_by_key(GOOGLE_SPEND_SHEET).sheet1.get_values()
+    except Exception as e:                                                       # noqa: BLE001
+        warn(f"Can't read the Google Ads spend sheet ({e}) - Google spend left blank. "
+             f"Is it shared with the bot email?")
         return None
-    print("Fetching Google Ads spend...")
-    t = requests.post("https://oauth2.googleapis.com/token", timeout=30, data={
-        "client_id": os.environ["GOOGLE_ADS_CLIENT_ID"], "client_secret": os.environ["GOOGLE_ADS_CLIENT_SECRET"],
-        "refresh_token": os.environ["GOOGLE_ADS_REFRESH_TOKEN"], "grant_type": "refresh_token"})
-    if t.status_code != 200:
-        sys.exit(f"Google OAuth error {t.status_code}: {t.text[:300]}")
-    h = {"Authorization": f"Bearer {t.json()['access_token']}",
-         "developer-token": os.environ["GOOGLE_ADS_DEVELOPER_TOKEN"], "Content-Type": "application/json"}
-    if os.getenv("GOOGLE_ADS_LOGIN_CUSTOMER_ID"):
-        h["login-customer-id"] = os.environ["GOOGLE_ADS_LOGIN_CUSTOMER_ID"].replace("-", "")
-    cid = os.environ["GOOGLE_ADS_CUSTOMER_ID"].replace("-", "")
-    ver = os.getenv("GOOGLE_ADS_API_VERSION", "v21")
-    q = ("SELECT segments.date, metrics.cost_micros FROM customer "
-         f"WHERE segments.date BETWEEN '{since.isoformat()}' AND '{until.isoformat()}'")
-    r = requests.post(f"https://googleads.googleapis.com/{ver}/customers/{cid}/googleAds:searchStream",
-                      headers=h, json={"query": q}, timeout=120)
-    if r.status_code != 200:
-        sys.exit(f"Google Ads API error {r.status_code} (version {ver}): {r.text[:300]}")
-    out = defaultdict(float)
-    for batch in r.json():
-        for row in batch.get("results", []):
-            out[date.fromisoformat(row["segments"]["date"])] += int(row["metrics"].get("costMicros", 0)) / 1e6
+    out = {}
+    for r in rows[1:]:
+        try:
+            d = date.fromisoformat(r[0][:10])
+            out[d] = float(str(r[1]).replace("$", "").replace(",", ""))
+        except (ValueError, IndexError):
+            continue
+    if not out:
+        warn("Google Ads spend sheet is empty - has the Google Ads script run?")
+        return None
+    if max(out) < until - timedelta(days=2):
+        warn(f"Google Ads spend sheet last date is {max(out)} - is the daily script still running?")
+    out = {d: v for d, v in out.items() if since <= d <= until}
     print(f"  {len(out)} days, ${sum(out.values()):,.0f}")
-    return dict(out)
+    return out
 
 
 # ── Xero gross margin ─────────────────────────────────────────────────────────
@@ -228,10 +224,7 @@ def gross_margins(months):
         gm = wr.load_inputs().get("gross_margin", wr.DEFAULT_GROSS_MARGIN)
         warn(f"Xero not connected - using the weekly report's gross margin ({gm:.0%}) for every month")
         return {(a.year, a.month): gm for a, _ in months}
-    tenant = xero_tenant(token)
-    h = {"Authorization": f"Bearer {token}", "xero-tenant-id": tenant, "Accept": "application/json"}
-    early = [(a, b) for a, b in months if (a.year, a.month) < TECH_WAGES_IN_COS_FROM]
-    tech_cost = tech_wages_by_month(h, early[0][0], early[-1][1]) if early else {}
+    h = {"Authorization": f"Bearer {token}", "xero-tenant-id": xero_tenant(token), "Accept": "application/json"}
     out = {}
     print("Fetching Xero P&L...")
     for a, b in months:
@@ -243,69 +236,11 @@ def gross_margins(months):
         income = lines.get("total trading income") or lines.get("total income")
         gp = lines.get("gross profit")
         if income and gp is not None:
-            tw = tech_cost.get((a.year, a.month), 0.0) if (a.year, a.month) < TECH_WAGES_IN_COS_FROM else 0.0
-            out[(a.year, a.month)] = (gp - tw) / income
-            extra = f", less tech wages+super ${tw:,.0f}" if tw else ""
-            print(f"  {a:%b %Y}: income ${income:,.0f}, GP ${gp:,.0f}{extra}, GM {(gp - tw) / income:.1%}")
+            out[(a.year, a.month)] = gp / income
+            print(f"  {a:%b %Y}: income ${income:,.0f}, GP ${gp:,.0f}, GM {gp / income:.1%}")
         else:
             warn(f"Xero P&L {a:%b %Y}: no 'Gross Profit' / 'Total Trading Income' line found")
         time.sleep(1)                                   # Xero allows 60 calls a minute
-    return out
-
-
-def tech_wages_by_month(h, frm, to):
-    """Tech wages + super from posted Xero pay runs, pro-rated by day into months. {(y, m): $}."""
-    want = {"".join(n.lower().split()): n for n in TECH_PAYROLL_NAMES}
-    base = "https://api.xero.com/payroll.xro/1.0"
-    print("Fetching Xero pay runs (tech wages before cost of sales included them)...")
-    runs, page = [], 1
-    while True:
-        r = requests.get(f"{base}/PayRuns", headers=h, params={"page": page}, timeout=60)
-        if r.status_code != 200:
-            sys.exit(f"Xero PayRuns error {r.status_code}: {r.text[:300]}\n"
-                     f"If 401/403, re-authorise with payroll access: {xero_auth_url()}")
-        batch = r.json().get("PayRuns", [])
-        runs += batch
-        if len(batch) < 100:
-            break
-        page += 1
-
-    def xdate(v):                                      # Xero sends /Date(1696118400000+0000)/ or ISO
-        v = v or ""
-        if v.startswith("/Date("):
-            return datetime.fromtimestamp(int(v[6:].split("+")[0].split(")")[0]) / 1000, timezone.utc).date()
-        return date.fromisoformat(v[:10])
-
-    out, found, seen_names = defaultdict(float), set(), set()
-    for run in runs:
-        if run.get("PayRunStatus") != "POSTED":
-            continue
-        ps, pe = xdate(run["PayRunPeriodStartDate"]), xdate(run["PayRunPeriodEndDate"])
-        if pe < frm or ps > to:
-            continue
-        r = requests.get(f"{base}/PayRuns/{run['PayRunID']}", headers=h, timeout=60)
-        if r.status_code != 200:
-            sys.exit(f"Xero PayRun error {r.status_code}: {r.text[:300]}")
-        time.sleep(1)
-        cost = 0.0
-        for slip in r.json()["PayRuns"][0].get("Payslips", []):
-            name = f"{slip.get('FirstName', '')} {slip.get('LastName', '')}".strip()
-            seen_names.add(name)
-            key = "".join(name.lower().split())
-            if key in want:
-                found.add(want[key])
-                cost += float(slip.get("Wages") or 0) + float(slip.get("Super") or 0)
-        days = (pe - ps).days + 1
-        d = ps
-        while d <= pe:                                  # spread the pay run evenly over its days
-            out[(d.year, d.month)] += cost / days
-            d += timedelta(days=1)
-    missing = [n for n in TECH_PAYROLL_NAMES if n not in found]
-    if missing:
-        warn(f"Not found in Xero pay runs {frm:%b %Y}-{to:%b %Y}: {', '.join(missing)}. "
-             f"Names on payslips: {', '.join(sorted(seen_names))}")
-    for k in sorted(out):
-        print(f"  {date(k[0], k[1], 1):%b %Y}: tech wages + super ${out[k]:,.0f}")
     return out
 
 
@@ -335,7 +270,7 @@ def rc_calls(since):
     h = {"Authorization": f"Bearer {rc_token()}"}
     params = {"type": "Voice", "view": "Simple", "perPage": 1000, "page": 1,
               "dateFrom": frm.strftime("%Y-%m-%dT%H:%M:%S.000Z")}
-    oldest, n = None, 0
+    n = 0
     while True:
         r = requests.get(f"{RC_SERVER}/restapi/v1.0/account/~/call-log", headers=h, params=params, timeout=120)
         if r.status_code == 429:
@@ -351,7 +286,6 @@ def rc_calls(since):
                 continue
             day = datetime.fromisoformat(rec["startTime"].replace("Z", "+00:00")).astimezone(BNE).date().isoformat()
             cache["calls"][rec["id"]] = [day, sorted(phones)[0], int(rec.get("duration") or 0), rec.get("result")]
-            oldest = min(oldest or day, day)
             n += 1
         if not (d.get("navigation") or {}).get("nextPage"):
             break
@@ -382,6 +316,53 @@ def mark_reached(eps, by_phone):
                             for d in by_phone.get(k[2:], []))
 
 
+# ── Techs ─────────────────────────────────────────────────────────────────────
+class TechStats:
+    """Per tech-day booked hours, availability, worked days and completed revenue."""
+
+    def __init__(self, sm8, names, today):
+        self.techs = wr.resolve_techs(names, sm8["staff"])                       # uuid -> name
+        self.worked = defaultdict(set)                                          # uuid -> dates
+        for a in sm8["jobactivity"]:
+            if wr.is_active(a) and a.get("staff_uuid") in self.techs:
+                s = wr.parse_dt(a.get("start_date"))
+                if s and SPEND_FROM <= s.date() <= today:
+                    self.worked[a["staff_uuid"]].add(s.date())
+        self.rev = defaultdict(float)                                           # (uuid, date) -> ex GST
+        for j in sm8["job"]:
+            u = j.get("completion_actioned_by_uuid")
+            if u in self.techs and wr.is_active(j) and (j.get("status") or "").lower() == "completed":
+                cd = wr.parse_date(j.get("completion_date"))
+                if cd and SPEND_FROM <= cd <= today:
+                    self.rev[(u, cd)] += float(j.get("total_invoice_amount") or 0) / GST
+                    self.worked[u].add(cd)
+        # available = every working day of a Sat-Fri week the tech worked in
+        self.avail = defaultdict(set)
+        for u, days in self.worked.items():
+            for ws in {wr.week_start(d) for d in days}:
+                self.avail[u] |= set(wr.working_days(ws, end=ws + timedelta(days=6)))
+        # booked hours per tech per working day (weekly_report's utilisation, one day at a time)
+        self.hours = {}
+        name_to_uuid = {n: u for u, n in self.techs.items()}
+        for d in wr.working_days(SPEND_FROM, end=today):
+            for name, booked, _ in wr.utilisation(sm8["jobactivity"], [d], self.techs)["rows"]:
+                self.hours[(name_to_uuid[name], d)] = booked
+
+    def period(self, frm, to):
+        booked = avail_days = worked = hits = 0
+        for u in self.techs:
+            for d in self.avail[u]:
+                if frm <= d <= to:
+                    avail_days += 1
+                    booked += self.hours.get((u, d), 0.0)
+            for d in self.worked[u]:
+                if frm <= d <= to:
+                    worked += 1
+                    hits += self.rev[(u, d)] > DAY_REVENUE_TARGET
+        util = booked / (avail_days * wr.HOURS_PER_DAY) if avail_days else None
+        return util, (hits / worked if worked else None)
+
+
 # ── Unit economics rows ───────────────────────────────────────────────────────
 def latest(dct, d):
     """Value for d's month, or the latest earlier month that has one."""
@@ -389,7 +370,7 @@ def latest(dct, d):
     return dct[max(keys)] if keys else None
 
 
-def ue_row(label, ch, eps, spend, frm, to, gm, ret):
+def row(label, ch, eps, spend, frm, to, gm, ret, tech):
     chans = CHANNELS if ch == "Total" else [ch]
     pool = [e for e in eps if e["channel"] in chans and frm <= e["start"] <= to]
     leads = len(pool)
@@ -410,7 +391,9 @@ def ue_row(label, ch, eps, spend, frm, to, gm, ret):
     gp = asp * gm if asp is not None and gm is not None else None
     ltgp = gp / (1 - ret) if gp is not None and ret is not None and ret < 1 else None
     ratio = ltgp / cac if ltgp is not None and cac else None
-    return [label, ch, sp, leads, cpl, booked, thru, reached, rb, conv, cac, asp, gm, gp, ret, ltgp, ratio]
+    util, pct1500 = tech.period(frm, to) if ch == "Total" else (None, None)
+    return [label, ch, sp, leads, cpl, booked, thru, reached, rb, conv, cac, asp, gm, gp, ret, ltgp, ratio,
+            util, pct1500]
 
 
 def periods(today):
@@ -428,110 +411,40 @@ def periods(today):
     return months[::-1], weeks[::-1], days
 
 
-def ue_blocks(eps, spend, gm_by_month, ret_by_month, today):
+def blocks(eps, spend, gm_by_month, ret_by_month, tech, today):
     months, weeks, days = periods(today)
-    blocks = []
+    out = []
     for title, plist in (("MONTHLY", months), ("WEEKLY (Sat-Fri)", weeks), (f"DAILY (last {DAILY_DAYS} days)", days)):
         rows = []
         for label, a, b in plist:
             gm, ret = latest(gm_by_month, a), latest(ret_by_month, a)
-            rows += [ue_row(label, ch, eps, spend, a, b, gm, ret) for ch in CHANNELS + ["Total"]]
-        blocks.append((title, UE_HEADER, rows))
-    return blocks
+            rows += [row(label, ch, eps, spend, a, b, gm, ret, tech) for ch in CHANNELS + ["Total"]]
+        out.append((title, rows))
+    return out
 
 
-# ── Techs ─────────────────────────────────────────────────────────────────────
-def tech_blocks(sm8, inp, today):
-    techs = wr.resolve_techs(inp.get("techs") or wr.DEFAULT_TECHS, sm8["staff"])      # uuid -> name
-    worked = defaultdict(set)                                                           # uuid -> dates
-    for a in sm8["jobactivity"]:
-        if wr.is_active(a) and a.get("staff_uuid") in techs:
-            s = wr.parse_dt(a.get("start_date"))
-            if s:
-                worked[a["staff_uuid"]].add(s.date())
-    rev = defaultdict(float)                                                            # (uuid, date) -> ex GST
-    for j in sm8["job"]:
-        u = j.get("completion_actioned_by_uuid")
-        if u in techs and wr.is_active(j) and (j.get("status") or "").lower() == "completed":
-            cd = wr.parse_date(j.get("completion_date"))
-            if cd:
-                rev[(u, cd)] += float(j.get("total_invoice_amount") or 0) / GST
-                worked[u].add(cd)
-
-    rows = []
-    last_full = wr.week_start(today) - timedelta(days=7)
-    ws = last_full
-    while ws >= SPEND_FROM:
-        we = ws + timedelta(days=6)
-        util = {name: (b, a) for name, b, a in wr.utilisation(sm8["jobactivity"], wr.working_days(ws, end=we), techs)["rows"]}
-        tb = ta = td = th = 0
-        week_rows = []
-        for u, name in techs.items():
-            days = [d for d in worked[u] if ws <= d <= we]
-            if not days:
-                continue                                    # didn't work this week: left out
-            hits = sum(1 for d in days if rev[(u, d)] > DAY_REVENUE_TARGET)
-            b, a = util[name]
-            week_rows.append([f"Wk {ws:%d %b %y}", name, b, a, b / a if a else None, len(days), hits, hits / len(days)])
-            tb, ta, td, th = tb + b, ta + a, td + len(days), th + hits
-        if week_rows:
-            rows += week_rows + [[f"Wk {ws:%d %b %y}", "All techs", tb, ta, tb / ta if ta else None, td, th,
-                                  th / td if td else None]]
-        ws -= timedelta(days=7)
-    return [("TECHS WEEKLY (Sat-Fri, complete weeks)", TECH_HEADER, rows)]
-
-
-# ── Google Sheet ──────────────────────────────────────────────────────────────
-def open_sheet():
-    import gspread
-    creds = os.getenv("GSHEET_CREDS", "gcp-service-account.json")
-    if not os.path.isabs(creds):
-        for base in (os.path.join(HERE, "..", "wkt-retention"), HERE):
-            if os.path.exists(os.path.join(base, creds)):
-                creds = os.path.join(base, creds)
-                break
-    return gspread.service_account(filename=creds).open_by_key(SHEET_ID)
-
-
+# ── Output ────────────────────────────────────────────────────────────────────
 def fmt_cell(v, f):
-    """Plain text values formatted in Python, so the tab needs no sheet formatting."""
     if v is None or v == "":
         return ""
     if not f or not isinstance(v, (int, float)):
         return v
-    if f.startswith("$"):
-        return f"${v:,.0f}"
-    if f.endswith("%"):
-        return f"{v:.0%}"
-    if f == "0.00":
-        return f"{v:.2f}"
-    if f == "0.0":
-        return f"{v:.1f}"
-    return f"{v:,.0f}"
+    return {"$": f"${v:,.0f}", "%": f"{v:.0%}", "2": f"{v:.2f}", "1": f"{v:.1f}"}.get(f, f"{v:,.0f}")
 
 
-def write_tab(sh, sections, note):
-    """sections: [(blocks, fmts)]. Everything goes on one tab, stacked."""
+def write_tab(sh, blks, note):
     import gspread
     try:
         ws = sh.worksheet(TAB)
     except gspread.WorksheetNotFound:
-        ws = sh.add_worksheet(title=TAB, rows=100, cols=len(UE_HEADER))
+        ws = sh.add_worksheet(title=TAB, rows=100, cols=len(HEADER))
     values = [[note]]
-    for blocks, fmts in sections:
-        for heading, header, rows in blocks:
-            values += [[], [heading], header] + [[fmt_cell(v, f) for v, f in zip(r, fmts)] for r in rows]
+    for heading, rows in blks:
+        values += [[], [heading], HEADER] + [[fmt_cell(v, f) for v, f in zip(r, FMT)] for r in rows]
     ws.clear()
-    ws.resize(rows=len(values) + 5, cols=len(UE_HEADER))
+    ws.resize(rows=len(values) + 5, cols=len(HEADER))
     ws.update(values=values, range_name="A1", value_input_option="USER_ENTERED")
     print(f"Wrote tab '{TAB}' ({len(values)} rows)")
-
-
-def print_block(heading, header, rows, n):
-    print(f"\n{heading}")
-    print("  " + " | ".join(header))
-    for r in rows[:n]:
-        print("  " + " | ".join("" if v is None else (f"{v:,.2f}" if isinstance(v, float) else str(v)) for v in r))
 
 
 # ── Main ──────────────────────────────────────────────────────────────────────
@@ -547,6 +460,7 @@ def main():
         sys.exit("Set UE_SHEET_ID in ~/wkt-reports/.env (the ID from the new sheet's URL).")
 
     today = date.today()                                                    # server runs on Brisbane time
+    gc = gclient()
     sm8 = wr.fetch_sm8()
     leads = wr.fetch_leads(today)
     first_lead = min((L["received"] for L in leads), default=None)
@@ -556,7 +470,7 @@ def main():
                              wr.booked_jobs_by_company(sm8["job"], sm8["jobactivity"]))
     mark_reached(eps, rc_calls(SPEND_FROM - timedelta(days=REACH_BEFORE_DAYS)))
 
-    spend = {"Facebook": meta_spend(SPEND_FROM, today), "Google": google_spend(SPEND_FROM, today)}
+    spend = {"Facebook": meta_spend(SPEND_FROM, today), "Google": google_spend(gc, SPEND_FROM, today)}
 
     complete, m = [], START
     while wr.add_months(m, 1) <= today.replace(day=1):
@@ -566,26 +480,27 @@ def main():
 
     series, _ = wr.retention_series(sm8["job"], sm8["jobactivity"], sm8.get("jobmaterial", []), today)
     if "lifetime_all" not in series:
-        sys.exit("weekly_report.py is missing the 'lifetime_all' retention series (see setup step 2).")
+        sys.exit("weekly_report.py is missing the 'lifetime_all' retention series.")
     ret_by_month = {}
     for lab, pct in series["lifetime_all"]:
         dt = datetime.strptime(lab, "%b %Y")
         ret_by_month[(dt.year, dt.month)] = pct / 100
 
-    ue = ue_blocks(eps, spend, gm_by_month, ret_by_month, today)
-    tech = tech_blocks(sm8, wr.load_inputs(), today)
+    print("Working out tech metrics...")
+    tech = TechStats(sm8, wr.load_inputs().get("techs") or wr.DEFAULT_TECHS, today)
+    blks = blocks(eps, spend, gm_by_month, ret_by_month, tech, today)
 
-    stamp = datetime.now(BNE).strftime("%d %b %Y %H:%M")
-    note = f"Updated {stamp}. Rewritten every run: don't type in this tab."
+    note = f"Updated {datetime.now(BNE):%d %b %Y %H:%M}. Rewritten every run: don't type in this tab."
     if WARNINGS:
         note += "  WARNINGS: " + " | ".join(w.split("\n")[0] for w in WARNINGS)
 
     if args.test:
-        print_block(*ue[0], 12)
-        print_block(*tech[0], 12)
+        for heading, rows in blks[:2]:
+            print(f"\n{heading}\n  " + " | ".join(HEADER))
+            for r in rows[:9]:
+                print("  " + " | ".join(str(fmt_cell(v, f)) for v, f in zip(r, FMT)))
         return
-    sh = open_sheet()
-    write_tab(sh, [(ue, UE_FMT), (tech, TECH_FMT)], note)
+    write_tab(gc.open_by_key(SHEET_ID), blks, note)
 
 
 if __name__ == "__main__":

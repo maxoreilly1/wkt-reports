@@ -40,6 +40,9 @@ Definitions
                week they worked. Can exceed 100%.
   Tech $1,500  % of tech-days worked where the jobs that tech completed that day total > $1,500
                ex GST. Each tech-day is one event. Worked = anything on the calendar or a completion.
+  12-mo spend  average spend ex GST in the 12 months from the customer's first job (feeds LTGP).
+  Revenue      Xero sales invoices dated in the period, ex GST (Total row).
+  Net profit   Xero P&L Net Profit for the period, weekly and monthly only (Total row).
   Debt %       Xero sales invoices dated in the period: amount still owing / invoice total.
                Recomputed every run, so it falls as debt is recovered.
 """
@@ -87,10 +90,11 @@ BNE                = timezone(timedelta(hours=10))
 
 TAB = "Unit Economics"
 HEADER = ["Period", "Channel", "Spend", "Leads", "CPL", "Booked", "Throughput", "Reached", "Reached %",
-          "Booked (reached)", "Conversion", "CAC", "ASP ex GST", "GM", "GP", "GP:CAC", "Lifetime retention",
-          "LTGP", "LTGP:CAC", "Tech utilisation", f"% tech-days > ${DAY_REVENUE_TARGET:,}", "Unrecovered debt %"]
-FMT = [None, None, "$", "n", "$", "n", "2", "n", "%", "n", "2", "$", "$", "%", "$", "1", "%", "$", "1",
-       "%", "%", "%"]
+          "Booked (reached)", "Conversion", "CAC", "ASP (first purchase)", "ASP (per year)", "GM", "GP", "GP:CAC",
+          "Lifetime retention", "LTGP", "LTGP:CAC", "Revenue ex GST", "Net profit", "Tech utilisation",
+          f"% tech-days > ${DAY_REVENUE_TARGET:,}", "Unrecovered debt %"]
+FMT = [None, None, "$", "n", "$", "n", "2", "n", "%", "n", "2", "$", "$", "$", "%", "$", "1", "%", "$", "1",
+       "$", "$", "%", "%", "%"]
 
 WARNINGS = []
 
@@ -257,8 +261,32 @@ def gross_margins(months, token):
     return out
 
 
+def net_profits(token, ranges):
+    """{(from, to): Xero P&L Net Profit} for each date range. Empty if Xero isn't connected."""
+    if not token:
+        warn("Xero not connected - Net profit left blank")
+        return {}
+    h = xero_headers(token)
+    out = {}
+    print(f"Fetching Xero net profit for {len(ranges)} weeks/months...")
+    for a, b in ranges:
+        r = requests.get("https://api.xero.com/api.xro/2.0/Reports/ProfitAndLoss", headers=h, timeout=60,
+                         params={"fromDate": a.isoformat(), "toDate": b.isoformat()})
+        if r.status_code == 429:
+            time.sleep(int(r.headers.get("Retry-After", 60)))
+            r = requests.get("https://api.xero.com/api.xro/2.0/Reports/ProfitAndLoss", headers=h, timeout=60,
+                             params={"fromDate": a.isoformat(), "toDate": b.isoformat()})
+        if r.status_code != 200:
+            sys.exit(f"Xero P&L error {r.status_code}: {r.text[:300]}")
+        lines = _pl_lines(r.json()["Reports"][0].get("Rows"), {})
+        if "net profit" in lines:
+            out[(a, b)] = lines["net profit"]
+        time.sleep(1.1)                                 # stay under 60 calls a minute
+    return out
+
+
 def xero_invoices(token, since):
-    """Sales invoices since `since`: [(date, total, amount_due)]. None if Xero isn't connected."""
+    """Sales invoices since `since`: [(date, total, amount_due, subtotal ex GST)]. None if not connected."""
     if not token:
         warn("Xero not connected - Unrecovered debt % left blank")
         return None
@@ -278,7 +306,8 @@ def xero_invoices(token, since):
         for inv in batch:
             d = (inv.get("DateString") or "")[:10]
             if d:
-                out.append((date.fromisoformat(d), float(inv.get("Total") or 0), float(inv.get("AmountDue") or 0)))
+                out.append((date.fromisoformat(d), float(inv.get("Total") or 0), float(inv.get("AmountDue") or 0),
+                            float(inv.get("SubTotal") or 0)))
         if len(batch) < 100:
             break
         page += 1
@@ -490,7 +519,7 @@ def latest(dct, d):
     return dct[max(keys)] if keys else None
 
 
-def row(label, ch, eps, spend, frm, to, gm, ret, tech, invoices):
+def row(label, ch, eps, spend, frm, to, gm, ret, tech, invoices, net):
     chans = CHANNELS if ch == "Total" else [ch]
     pool = [e for e in eps if e["channel"] in chans and frm <= e["start"] <= to]
     leads = len(pool)
@@ -512,17 +541,20 @@ def row(label, ch, eps, spend, frm, to, gm, ret, tech, invoices):
     gp = asp * gm if asp is not None and gm is not None else None
     gp_cac = gp / cac if gp is not None and cac else None
     yv = [e["year_value"] for e in pool if e["booked"] and e.get("year_value") is not None]
-    ltgp = (sum(yv) / len(yv)) * gm / (1 - ret) if yv and gm is not None and ret is not None and ret < 1 else None
+    spend12 = sum(yv) / len(yv) if yv else None
+    ltgp = spend12 * gm / (1 - ret) if spend12 is not None and gm is not None and ret is not None and ret < 1 else None
     ratio = ltgp / cac if ltgp is not None and cac else None
-    util = pct1500 = debt = None
+    util = pct1500 = debt = revenue = profit = None
     if ch == "Total":
         util, pct1500 = tech.period(frm, to)
+        profit = net.get((frm, to))
         if invoices is not None:
-            inv = [(t, due) for d, t, due in invoices if frm <= d <= to]
-            tot = sum(t for t, _ in inv)
-            debt = sum(due for _, due in inv) / tot if tot else None
-    return [label, ch, sp, leads, cpl, booked, thru, reached, rpct, rb, conv, cac, asp, gm, gp, gp_cac, ret,
-            ltgp, ratio, util, pct1500, debt]
+            inv = [x for x in invoices if frm <= x[0] <= to]
+            tot = sum(x[1] for x in inv)
+            debt = sum(x[2] for x in inv) / tot if tot else None
+            revenue = sum(x[3] for x in inv)
+    return [label, ch, sp, leads, cpl, booked, thru, reached, rpct, rb, conv, cac, asp, spend12, gm, gp, gp_cac,
+            ret, ltgp, ratio, revenue, profit, util, pct1500, debt]
 
 
 def periods(today):
@@ -540,14 +572,14 @@ def periods(today):
     return months[::-1], weeks[::-1], days
 
 
-def blocks(eps, spend, gm_by_month, ret_by_month, tech, invoices, today):
+def blocks(eps, spend, gm_by_month, ret_by_month, tech, invoices, net, today):
     months, weeks, days = periods(today)
     out = []
     for title, plist in (("MONTHLY", months), ("WEEKLY (Sat-Fri)", weeks), (f"DAILY (last {DAILY_DAYS} days)", days)):
         rows = []
         for label, a, b in plist:
             gm, ret = latest(gm_by_month, a), latest(ret_by_month, a)
-            rows += [row(label, ch, eps, spend, a, b, gm, ret, tech, invoices) for ch in CHANNELS + ["Total"]]
+            rows += [row(label, ch, eps, spend, a, b, gm, ret, tech, invoices, net) for ch in CHANNELS + ["Total"]]
         out.append((title, rows))
     return out
 
@@ -558,7 +590,8 @@ def fmt_cell(v, f):
         return ""
     if not f or not isinstance(v, (int, float)):
         return v
-    return {"$": f"${v:,.0f}", "%": f"{v:.0%}", "2": f"{v:.2f}", "1": f"{v:.1f}"}.get(f, f"{v:,.0f}")
+    money = f"-${-v:,.0f}" if v < 0 else f"${v:,.0f}"
+    return {"$": money, "%": f"{v:.0%}", "2": f"{v:.2f}", "1": f"{v:.1f}"}.get(f, f"{v:,.0f}")
 
 
 def write_tab(sh, blks, note):
@@ -610,6 +643,8 @@ def main():
     xtoken = xero_access_token()
     gm_by_month = gross_margins(complete, xtoken)
     invoices = xero_invoices(xtoken, SPEND_FROM)
+    months_p, weeks_p, _ = periods(today)
+    net = net_profits(xtoken, [(a, b) for _, a, b in months_p + weeks_p])
 
     series, _ = wr.retention_series(sm8["job"], sm8["jobactivity"], sm8.get("jobmaterial", []), today)
     if "lifetime_all" not in series:
@@ -621,7 +656,7 @@ def main():
 
     print("Working out tech metrics...")
     tech = TechStats(sm8, wr.load_inputs().get("techs") or wr.DEFAULT_TECHS, today)
-    blks = blocks(eps, spend, gm_by_month, ret_by_month, tech, invoices, today)
+    blks = blocks(eps, spend, gm_by_month, ret_by_month, tech, invoices, net, today)
 
     note = f"Updated {datetime.now(BNE):%d %b %Y %H:%M}. Rewritten every run: don't type in this tab."
     if WARNINGS:

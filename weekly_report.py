@@ -593,7 +593,7 @@ def retention_series(jobs, activities, materials, today):
     first_this = today.replace(day=1)
     last_start = add_months(first_this, -1)
     settle_cut = add_months(first_this, -RETENTION_SETTLE_MONTHS)
-    series = {"live": [], "settled": [], "lifetime": []}
+    series = {"live": [], "settled": [], "lifetime": [], "lifetime_all": []}
     last = {}
     m = date(*RETENTION_START, 1)
     while m <= last_start:
@@ -603,6 +603,7 @@ def retention_series(jobs, activities, materials, today):
         ever = sum(returned(cu, e, None) for cu, e in custs.items())
         lab = m.strftime("%b %Y")
         pct = lambda k: (k / n * 100) if n else 0.0
+        series["lifetime_all"].append((lab, pct(ever)))
         if m <= settle_cut:
             series["settled"].append((lab, pct(in_win)))
             series["lifetime"].append((lab, pct(ever)))

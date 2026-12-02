@@ -75,8 +75,9 @@ XERO_REDIRECT      = os.getenv("XERO_REDIRECT_URI", "https://localhost")
 XERO_SCOPES        = os.getenv("XERO_SCOPES", "offline_access accounting.reports.profitandloss.read "
                                               "payroll.payruns.read payroll.payslip.read")
 TECH_WAGES_IN_COS_FROM = (2026, 10)              # from this month Xero cost of sales includes tech wages
+# names exactly as they appear on Xero payslips (Xero spells Hayden "Johnson", Archie "Erchambald")
 TECH_PAYROLL_NAMES = ["Sam Dickinson", "Dominic Richardson", "Greg Edwards", "Ethan McDougall",
-                      "Hayden Johnston", "Bradley Dirksen", "Mitchell Coleridge", "Archie Organon"]
+                      "Hayden Johnson", "Erchambald Organon"]
 BNE                = timezone(timedelta(hours=10))
 
 TAB = "Unit Economics"

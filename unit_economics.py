@@ -42,6 +42,8 @@ Definitions
   Tech $1,500  % of tech-days worked where the jobs that tech completed that day total > $1,500
                ex GST. Each tech-day is one event. Worked = anything on the calendar or a completion.
   12-mo spend  average spend ex GST in the 12 months from the customer's first job (feeds LTGP).
+  GP/lead 30d  (sum of ASP (<30d) sales x GM - spend) / leads.
+  LTGP/lead    (sum of ASP (per year) sales / (1 - retention) x GM - spend) / leads.
   Revenue      Xero sales invoices dated in the period, ex GST (Total row).
   Net profit   Xero P&L Net Profit for the period, weekly and monthly only (Total row).
   Debt %       Xero sales invoices dated in the period: amount still owing / invoice total.
@@ -92,10 +94,10 @@ BNE                = timezone(timedelta(hours=10))
 TAB = "Unit Economics"
 HEADER = ["Period", "Channel", "Spend", "Leads", "CPL", "Booked", "Throughput", "Reached", "Reached %",
           "Booked (reached)", "Conversion", "CAC", "ASP (<30 days)", "ASP (per year)", "GM", "GP", "GP:CAC",
-          "Lifetime retention", "LTGP", "LTGP:CAC", "Revenue ex GST", "Net profit", "Tech utilisation",
+          "Lifetime retention", "LTGP", "LTGP:CAC", "GP / lead (<30 days)", "LTGP / lead (per year)", "Revenue ex GST", "Net profit", "Tech utilisation",
           f"% tech-days > ${DAY_REVENUE_TARGET:,}", "Unrecovered debt %"]
 FMT = [None, None, "$", "n", "$", "n", "2", "n", "%", "n", "2", "$", "$", "$", "%", "$", "1", "%", "$", "1",
-       "$", "$", "%", "%", "%"]
+       "$", "$", "$", "$", "%", "%", "%"]
 
 WARNINGS = []
 
@@ -552,6 +554,9 @@ def row(label, ch, eps, spend, frm, to, gm, ret, tech, invoices, net):
     spend12 = sum(yv) / len(yv) if yv else None
     ltgp = spend12 * gm / (1 - ret) if spend12 is not None and gm is not None and ret is not None and ret < 1 else None
     ratio = ltgp / cac if ltgp is not None and cac else None
+    gp30_lead = (sum(vals) * gm - sp) / leads if sp is not None and gm is not None and leads else None
+    ltgp_lead = (sum(yv) / (1 - ret) * gm - sp) / leads \
+        if sp is not None and gm is not None and ret is not None and ret < 1 and leads else None
     util = pct1500 = debt = revenue = profit = None
     if ch == "Total":
         util, pct1500 = tech.period(frm, to)
@@ -562,7 +567,7 @@ def row(label, ch, eps, spend, frm, to, gm, ret, tech, invoices, net):
             debt = sum(x[2] for x in inv) / tot if tot else None
             revenue = sum(x[3] for x in inv)
     return [label, ch, sp, leads, cpl, booked, thru, reached, rpct, rb, conv, cac, asp, spend12, gm, gp, gp_cac,
-            ret, ltgp, ratio, revenue, profit, util, pct1500, debt]
+            ret, ltgp, ratio, gp30_lead, ltgp_lead, revenue, profit, util, pct1500, debt]
 
 
 def periods(today):

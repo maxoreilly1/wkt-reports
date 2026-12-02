@@ -20,22 +20,28 @@ Definitions
   CPL          spend / leads.
   Booked       job on the calendar (or Completed) within 30 days of the lead.
   Throughput   booked / leads.
-  Reached      lead had a connected RingCentral call (either direction, >= 45s) with their number,
-               from 1 day before to 30 days after the lead.
+  Reached      from 1 day before to 30 days after the lead: a connected RingCentral call (either
+               direction, >= 45s) with their number, OR a reply to our ServiceM8 SMS/email (ServiceM8
+               notifies admin@ from messaging-service@post.servicem8.com with the customer's name;
+               matched by name to a contact on the lead's own ServiceM8 client).
+  Reached %    reached / leads.
   Conversion   booked reached leads / reached leads.
   CAC          CPL / throughput.
   ASP          first earned sale per booked lead, ex GST.
   GM           Xero P&L gross profit / income for that month (tech wages are in cost of sales from
                May 2026). Months without a figure (e.g. the current month) use the latest one.
-  GP           ASP x GM.
+  GP           ASP x GM (first job only).   GP:CAC = GP / CAC.
   Retention    lifetime retention of the cohort due that month, recomputed every run. The current
                month uses last month.
-  LTGP         GP / (1 - lifetime retention).
+  LTGP         (average spend ex GST in the 12 months from the customer's first job x GM)
+               / (1 - lifetime retention). Recent customers rise each run as their year fills in.
   Tech util    booked hours / (8h x working days), booked hours per weekly_report rules (job time
                plus gaps <= 1h). A tech counts as available for every working day of any Sat-Fri
                week they worked. Can exceed 100%.
   Tech $1,500  % of tech-days worked where the jobs that tech completed that day total > $1,500
                ex GST. Each tech-day is one event. Worked = anything on the calendar or a completion.
+  Debt %       Xero sales invoices dated in the period: amount still owing / invoice total.
+               Recomputed every run, so it falls as debt is recovered.
 """
 import os
 import sys
@@ -73,14 +79,18 @@ RC_SERVER          = os.getenv("RC_SERVER_URL", "https://platform.ringcentral.co
 RC_CACHE           = os.path.join(HERE, "rc_calls_cache.json")
 XERO_TOKENS        = os.path.join(HERE, "xero_tokens.json")
 XERO_REDIRECT      = os.getenv("XERO_REDIRECT_URI", "https://localhost")
-XERO_SCOPES        = os.getenv("XERO_SCOPES", "offline_access accounting.reports.profitandloss.read")
+XERO_SCOPES        = os.getenv("XERO_SCOPES", "offline_access accounting.reports.profitandloss.read "
+                                              "accounting.invoices.read")
+SM8_REPLY_SENDER   = "messaging-service@post.servicem8.com"
+REPLY_CACHE        = os.path.join(HERE, "sm8_replies_cache.json")
 BNE                = timezone(timedelta(hours=10))
 
 TAB = "Unit Economics"
-HEADER = ["Period", "Channel", "Spend", "Leads", "CPL", "Booked", "Throughput", "Reached",
-          "Booked (reached)", "Conversion", "CAC", "ASP ex GST", "GM", "GP", "Lifetime retention", "LTGP",
-          "LTGP:CAC", "Tech utilisation", f"% tech-days > ${DAY_REVENUE_TARGET:,}"]
-FMT = [None, None, "$", "n", "$", "n", "2", "n", "n", "2", "$", "$", "%", "$", "%", "$", "1", "%", "%"]
+HEADER = ["Period", "Channel", "Spend", "Leads", "CPL", "Booked", "Throughput", "Reached", "Reached %",
+          "Booked (reached)", "Conversion", "CAC", "ASP ex GST", "GM", "GP", "GP:CAC", "Lifetime retention",
+          "LTGP", "LTGP:CAC", "Tech utilisation", f"% tech-days > ${DAY_REVENUE_TARGET:,}", "Unrecovered debt %"]
+FMT = [None, None, "$", "n", "$", "n", "2", "n", "%", "n", "2", "$", "$", "%", "$", "1", "%", "$", "1",
+       "%", "%", "%"]
 
 WARNINGS = []
 
@@ -217,14 +227,17 @@ def _pl_lines(rows, out):
     return out
 
 
-def gross_margins(months):
+def xero_headers(token):
+    return {"Authorization": f"Bearer {token}", "xero-tenant-id": xero_tenant(token), "Accept": "application/json"}
+
+
+def gross_margins(months, token):
     """months: [(first_day, last_day)] -> {(y, m): margin}. Falls back to the weekly report's margin."""
-    token = xero_access_token()
     if not token:
         gm = wr.load_inputs().get("gross_margin", wr.DEFAULT_GROSS_MARGIN)
         warn(f"Xero not connected - using the weekly report's gross margin ({gm:.0%}) for every month")
         return {(a.year, a.month): gm for a, _ in months}
-    h = {"Authorization": f"Bearer {token}", "xero-tenant-id": xero_tenant(token), "Accept": "application/json"}
+    h = xero_headers(token)
     out = {}
     print("Fetching Xero P&L...")
     for a, b in months:
@@ -241,6 +254,93 @@ def gross_margins(months):
         else:
             warn(f"Xero P&L {a:%b %Y}: no 'Gross Profit' / 'Total Trading Income' line found")
         time.sleep(1)                                   # Xero allows 60 calls a minute
+    return out
+
+
+def xero_invoices(token, since):
+    """Sales invoices since `since`: [(date, total, amount_due)]. None if Xero isn't connected."""
+    if not token:
+        warn("Xero not connected - Unrecovered debt % left blank")
+        return None
+    h = xero_headers(token)
+    out, page = [], 1
+    print("Fetching Xero invoices...")
+    while True:
+        r = requests.get("https://api.xero.com/api.xro/2.0/Invoices", headers=h, timeout=60, params={
+            "where": f'Type=="ACCREC" AND Date>=DateTime({since.year},{since.month},{since.day})',
+            "Statuses": "AUTHORISED,PAID", "summaryOnly": "true", "page": page})
+        if r.status_code in (401, 403):
+            warn(f"Xero refused invoice access ({r.status_code}) - re-authorise with invoices: {xero_auth_url()}")
+            return None
+        if r.status_code != 200:
+            sys.exit(f"Xero invoices error {r.status_code}: {r.text[:300]}")
+        batch = r.json().get("Invoices", [])
+        for inv in batch:
+            d = (inv.get("DateString") or "")[:10]
+            if d:
+                out.append((date.fromisoformat(d), float(inv.get("Total") or 0), float(inv.get("AmountDue") or 0)))
+        if len(batch) < 100:
+            break
+        page += 1
+        time.sleep(1)
+    print(f"  {len(out)} invoices, ${sum(x[1] for x in out):,.0f} invoiced, ${sum(x[2] for x in out):,.0f} owing")
+    return out
+
+
+# ── ServiceM8 SMS / email replies (notifications in admin@) ───────────────────
+def norm_name(n):
+    return " ".join((n or "").lower().replace(".", " ").split())
+
+
+def sm8_replies(since):
+    """Customer replies to ServiceM8 messages, cached. Returns normalised name -> [dates]."""
+    cache = {"last_fetch": None, "replies": {}}
+    if os.path.exists(REPLY_CACHE):
+        with open(REPLY_CACHE) as f:
+            cache = json.load(f)
+    frm = (datetime.fromisoformat(cache["last_fetch"]) - timedelta(days=2)) if cache.get("last_fetch") \
+        else datetime.combine(since, datetime.min.time())
+    mailbox = os.getenv("LEADS_MAILBOX", "admin@wekilltermites.com.au")
+    print(f"Reading ServiceM8 reply notifications in {mailbox} since {frm:%Y-%m-%d}...")
+    h = {"Authorization": f"Bearer {wr.graph_token()}"}
+    url = f"{wr.GRAPH_BASE}/users/{mailbox}/messages"
+    params = {"$filter": f"receivedDateTime ge {frm:%Y-%m-%dT%H:%M:%SZ} and "
+                         f"from/emailAddress/address eq '{SM8_REPLY_SENDER}'",
+              "$select": "id,receivedDateTime,from", "$top": "100"}
+    n = 0
+    while url:
+        r = requests.get(url, headers=h, params=params, timeout=60)
+        if r.status_code != 200:
+            sys.exit(f"Outlook (Graph) error {r.status_code}: {r.text[:300]}")
+        d = r.json()
+        for m in d.get("value", []):
+            name = norm_name(((m.get("from") or {}).get("emailAddress") or {}).get("name"))
+            if not name or "we kill termites" in name:
+                continue
+            day = datetime.fromisoformat(m["receivedDateTime"].replace("Z", "+00:00")).astimezone(BNE).date()
+            cache["replies"][m["id"]] = [day.isoformat(), name]
+            n += 1
+        url, params = d.get("@odata.nextLink"), None
+    cache["last_fetch"] = datetime.now(timezone.utc).replace(tzinfo=None).isoformat(timespec="seconds")
+    with open(REPLY_CACHE, "w") as f:
+        json.dump(cache, f)
+    print(f"  {n} replies read, {len(cache['replies'])} cached")
+    by_name = defaultdict(list)
+    for day, name in cache["replies"].values():
+        by_name[name].append(date.fromisoformat(day))
+    return by_name
+
+
+def contact_names(sm8):
+    """company_uuid -> set of normalised contact names (client contacts + job contacts)."""
+    job_co = {j.get("uuid"): j.get("company_uuid") for j in sm8["job"]}
+    out = defaultdict(set)
+    for c, cu in [(c, c.get("company_uuid")) for c in sm8["companycontact"]] + \
+                 [(c, job_co.get(c.get("job_uuid"))) for c in sm8["jobcontact"]]:
+        if cu and wr.is_active(c):
+            n = norm_name(f"{c.get('first') or ''} {c.get('last') or ''}")
+            if n:
+                out[cu].add(n)
     return out
 
 
@@ -305,15 +405,35 @@ def rc_calls(since):
     return by_phone
 
 
-def mark_reached(eps, by_phone):
+def mark_reached(eps, by_phone, replies, names_by_co):
     for ep in eps:
         if by_phone is None:
             ep["reached"] = None
             continue
         lo = ep["start"] - timedelta(days=REACH_BEFORE_DAYS)
         hi = ep["start"] + timedelta(days=REACH_AFTER_DAYS)
-        ep["reached"] = any(lo <= d <= hi for k in ep["keys"] if k.startswith("p:")
-                            for d in by_phone.get(k[2:], []))
+        called = any(lo <= d <= hi for k in ep["keys"] if k.startswith("p:") for d in by_phone.get(k[2:], []))
+        names = set().union(*(names_by_co.get(cu, set()) for cu in ep["companies"])) if ep["companies"] else set()
+        replied = any(lo <= d <= hi for n in names for d in replies.get(n, []))
+        ep["reached"] = called or replied
+
+
+def add_year_value(eps, jobs_by_co):
+    """ep['year_value']: earned sales ex GST in the 12 months from the first earned job."""
+    when = {j[2]: j[0] for jobs in jobs_by_co.values() for j in jobs}
+    for ep in eps:
+        fd = when.get(ep.get("first_job"))
+        if not fd:
+            ep["year_value"] = None
+            continue
+        end = wr.add_months(fd, 12)
+        seen, total = set(), 0.0
+        for cu in ep["companies"]:
+            for d, v, uuid, earned in jobs_by_co.get(cu, []):
+                if earned and fd <= d < end and uuid not in seen:
+                    seen.add(uuid)
+                    total += v
+        ep["year_value"] = total / GST
 
 
 # ── Techs ─────────────────────────────────────────────────────────────────────
@@ -370,7 +490,7 @@ def latest(dct, d):
     return dct[max(keys)] if keys else None
 
 
-def row(label, ch, eps, spend, frm, to, gm, ret, tech):
+def row(label, ch, eps, spend, frm, to, gm, ret, tech, invoices):
     chans = CHANNELS if ch == "Total" else [ch]
     pool = [e for e in eps if e["channel"] in chans and frm <= e["start"] <= to]
     leads = len(pool)
@@ -378,22 +498,31 @@ def row(label, ch, eps, spend, frm, to, gm, ret, tech):
     sp = None if any(spend[c] is None for c in chans) else \
         sum(v for c in chans for d, v in spend[c].items() if frm <= d <= to)
     if pool and pool[0]["reached"] is None:
-        reached = rb = conv = None
+        reached = rpct = rb = conv = None
     else:
         rp = [e for e in pool if e["reached"]]
         reached, rb = len(rp), sum(1 for e in rp if e["booked"])
         conv = rb / reached if reached else None
+        rpct = reached / leads if leads else None
     vals = [e["first_value"] / GST for e in pool if e["booked"] and e["first_value"] is not None]
     asp = sum(vals) / len(vals) if vals else None
     cpl = sp / leads if sp is not None and leads else None
     thru = booked / leads if leads else None
     cac = cpl / thru if cpl is not None and thru else None
     gp = asp * gm if asp is not None and gm is not None else None
-    ltgp = gp / (1 - ret) if gp is not None and ret is not None and ret < 1 else None
+    gp_cac = gp / cac if gp is not None and cac else None
+    yv = [e["year_value"] for e in pool if e["booked"] and e.get("year_value") is not None]
+    ltgp = (sum(yv) / len(yv)) * gm / (1 - ret) if yv and gm is not None and ret is not None and ret < 1 else None
     ratio = ltgp / cac if ltgp is not None and cac else None
-    util, pct1500 = tech.period(frm, to) if ch == "Total" else (None, None)
-    return [label, ch, sp, leads, cpl, booked, thru, reached, rb, conv, cac, asp, gm, gp, ret, ltgp, ratio,
-            util, pct1500]
+    util = pct1500 = debt = None
+    if ch == "Total":
+        util, pct1500 = tech.period(frm, to)
+        if invoices is not None:
+            inv = [(t, due) for d, t, due in invoices if frm <= d <= to]
+            tot = sum(t for t, _ in inv)
+            debt = sum(due for _, due in inv) / tot if tot else None
+    return [label, ch, sp, leads, cpl, booked, thru, reached, rpct, rb, conv, cac, asp, gm, gp, gp_cac, ret,
+            ltgp, ratio, util, pct1500, debt]
 
 
 def periods(today):
@@ -411,14 +540,14 @@ def periods(today):
     return months[::-1], weeks[::-1], days
 
 
-def blocks(eps, spend, gm_by_month, ret_by_month, tech, today):
+def blocks(eps, spend, gm_by_month, ret_by_month, tech, invoices, today):
     months, weeks, days = periods(today)
     out = []
     for title, plist in (("MONTHLY", months), ("WEEKLY (Sat-Fri)", weeks), (f"DAILY (last {DAILY_DAYS} days)", days)):
         rows = []
         for label, a, b in plist:
             gm, ret = latest(gm_by_month, a), latest(ret_by_month, a)
-            rows += [row(label, ch, eps, spend, a, b, gm, ret, tech) for ch in CHANNELS + ["Total"]]
+            rows += [row(label, ch, eps, spend, a, b, gm, ret, tech, invoices) for ch in CHANNELS + ["Total"]]
         out.append((title, rows))
     return out
 
@@ -466,9 +595,11 @@ def main():
     first_lead = min((L["received"] for L in leads), default=None)
     if first_lead and date.fromisoformat(first_lead) > SPEND_FROM:
         warn(f"Lead emails only go back to {first_lead} - leads before then are missing (set UE_START later)")
-    eps = wr.attach_bookings(wr.build_episodes(leads), wr.contact_index(sm8),
-                             wr.booked_jobs_by_company(sm8["job"], sm8["jobactivity"]))
-    mark_reached(eps, rc_calls(SPEND_FROM - timedelta(days=REACH_BEFORE_DAYS)))
+    jobs_by_co = wr.booked_jobs_by_company(sm8["job"], sm8["jobactivity"])
+    eps = wr.attach_bookings(wr.build_episodes(leads), wr.contact_index(sm8), jobs_by_co)
+    add_year_value(eps, jobs_by_co)
+    since = SPEND_FROM - timedelta(days=REACH_BEFORE_DAYS)
+    mark_reached(eps, rc_calls(since), sm8_replies(since), contact_names(sm8))
 
     spend = {"Facebook": meta_spend(SPEND_FROM, today), "Google": google_spend(gc, SPEND_FROM, today)}
 
@@ -476,7 +607,9 @@ def main():
     while wr.add_months(m, 1) <= today.replace(day=1):
         complete.append((m, wr.add_months(m, 1) - timedelta(days=1)))
         m = wr.add_months(m, 1)
-    gm_by_month = gross_margins(complete)
+    xtoken = xero_access_token()
+    gm_by_month = gross_margins(complete, xtoken)
+    invoices = xero_invoices(xtoken, SPEND_FROM)
 
     series, _ = wr.retention_series(sm8["job"], sm8["jobactivity"], sm8.get("jobmaterial", []), today)
     if "lifetime_all" not in series:
@@ -488,7 +621,7 @@ def main():
 
     print("Working out tech metrics...")
     tech = TechStats(sm8, wr.load_inputs().get("techs") or wr.DEFAULT_TECHS, today)
-    blks = blocks(eps, spend, gm_by_month, ret_by_month, tech, today)
+    blks = blocks(eps, spend, gm_by_month, ret_by_month, tech, invoices, today)
 
     note = f"Updated {datetime.now(BNE):%d %b %Y %H:%M}. Rewritten every run: don't type in this tab."
     if WARNINGS:

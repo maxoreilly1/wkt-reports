@@ -25,7 +25,9 @@ Definitions
   CAC          CPL / throughput.
   ASP          first earned sale per booked lead, ex GST.
   GP           ASP x GM (gross profit per customer on the first job).
-  GM           Xero P&L gross profit / income for that month. Months without a figure (e.g. the
+  GM           Xero P&L gross profit / income for that month. Before TECH_WAGES_IN_COS_FROM, tech
+               wages + super sat outside cost of sales, so they're taken from Xero pay runs (techs in
+               TECH_PAYROLL_NAMES, pro-rated by day) and subtracted. Months without a figure (e.g. the
                current month) use the latest month that has one.
   Retention    lifetime retention of the cohort due that month, recomputed every run. The current
                month uses last month.
@@ -70,7 +72,11 @@ RC_SERVER          = os.getenv("RC_SERVER_URL", "https://platform.ringcentral.co
 RC_CACHE           = os.path.join(HERE, "rc_calls_cache.json")
 XERO_TOKENS        = os.path.join(HERE, "xero_tokens.json")
 XERO_REDIRECT      = os.getenv("XERO_REDIRECT_URI", "https://localhost")
-XERO_SCOPES        = os.getenv("XERO_SCOPES", "offline_access accounting.reports.read")
+XERO_SCOPES        = os.getenv("XERO_SCOPES", "offline_access accounting.reports.profitandloss.read "
+                                              "payroll.payruns.read payroll.payslip.read")
+TECH_WAGES_IN_COS_FROM = (2026, 10)              # from this month Xero cost of sales includes tech wages
+TECH_PAYROLL_NAMES = ["Sam Dickinson", "Dominic Richardson", "Greg Edwards", "Ethan McDougall",
+                      "Hayden Johnston", "Bradley Dirksen", "Mitchell Coleridge", "Archie Organon"]
 BNE                = timezone(timedelta(hours=10))
 
 TAB = "Unit Economics"
@@ -223,6 +229,8 @@ def gross_margins(months):
         return {(a.year, a.month): gm for a, _ in months}
     tenant = xero_tenant(token)
     h = {"Authorization": f"Bearer {token}", "xero-tenant-id": tenant, "Accept": "application/json"}
+    early = [(a, b) for a, b in months if (a.year, a.month) < TECH_WAGES_IN_COS_FROM]
+    tech_cost = tech_wages_by_month(h, early[0][0], early[-1][1]) if early else {}
     out = {}
     print("Fetching Xero P&L...")
     for a, b in months:
@@ -234,11 +242,69 @@ def gross_margins(months):
         income = lines.get("total trading income") or lines.get("total income")
         gp = lines.get("gross profit")
         if income and gp is not None:
-            out[(a.year, a.month)] = gp / income
-            print(f"  {a:%b %Y}: income ${income:,.0f}, GP ${gp:,.0f}, GM {gp / income:.1%}")
+            tw = tech_cost.get((a.year, a.month), 0.0) if (a.year, a.month) < TECH_WAGES_IN_COS_FROM else 0.0
+            out[(a.year, a.month)] = (gp - tw) / income
+            extra = f", less tech wages+super ${tw:,.0f}" if tw else ""
+            print(f"  {a:%b %Y}: income ${income:,.0f}, GP ${gp:,.0f}{extra}, GM {(gp - tw) / income:.1%}")
         else:
             warn(f"Xero P&L {a:%b %Y}: no 'Gross Profit' / 'Total Trading Income' line found")
         time.sleep(1)                                   # Xero allows 60 calls a minute
+    return out
+
+
+def tech_wages_by_month(h, frm, to):
+    """Tech wages + super from posted Xero pay runs, pro-rated by day into months. {(y, m): $}."""
+    want = {"".join(n.lower().split()): n for n in TECH_PAYROLL_NAMES}
+    base = "https://api.xero.com/payroll.xro/1.0"
+    print("Fetching Xero pay runs (tech wages before cost of sales included them)...")
+    runs, page = [], 1
+    while True:
+        r = requests.get(f"{base}/PayRuns", headers=h, params={"page": page}, timeout=60)
+        if r.status_code != 200:
+            sys.exit(f"Xero PayRuns error {r.status_code}: {r.text[:300]}\n"
+                     f"If 401/403, re-authorise with payroll access: {xero_auth_url()}")
+        batch = r.json().get("PayRuns", [])
+        runs += batch
+        if len(batch) < 100:
+            break
+        page += 1
+
+    def xdate(v):                                      # Xero sends /Date(1696118400000+0000)/ or ISO
+        v = v or ""
+        if v.startswith("/Date("):
+            return datetime.fromtimestamp(int(v[6:].split("+")[0].split(")")[0]) / 1000, timezone.utc).date()
+        return date.fromisoformat(v[:10])
+
+    out, found, seen_names = defaultdict(float), set(), set()
+    for run in runs:
+        if run.get("PayRunStatus") != "POSTED":
+            continue
+        ps, pe = xdate(run["PayRunPeriodStartDate"]), xdate(run["PayRunPeriodEndDate"])
+        if pe < frm or ps > to:
+            continue
+        r = requests.get(f"{base}/PayRuns/{run['PayRunID']}", headers=h, timeout=60)
+        if r.status_code != 200:
+            sys.exit(f"Xero PayRun error {r.status_code}: {r.text[:300]}")
+        time.sleep(1)
+        cost = 0.0
+        for slip in r.json()["PayRuns"][0].get("Payslips", []):
+            name = f"{slip.get('FirstName', '')} {slip.get('LastName', '')}".strip()
+            seen_names.add(name)
+            key = "".join(name.lower().split())
+            if key in want:
+                found.add(want[key])
+                cost += float(slip.get("Wages") or 0) + float(slip.get("Super") or 0)
+        days = (pe - ps).days + 1
+        d = ps
+        while d <= pe:                                  # spread the pay run evenly over its days
+            out[(d.year, d.month)] += cost / days
+            d += timedelta(days=1)
+    missing = [n for n in TECH_PAYROLL_NAMES if n not in found]
+    if missing:
+        warn(f"Not found in Xero pay runs {frm:%b %Y}-{to:%b %Y}: {', '.join(missing)}. "
+             f"Names on payslips: {', '.join(sorted(seen_names))}")
+    for k in sorted(out):
+        print(f"  {date(k[0], k[1], 1):%b %Y}: tech wages + super ${out[k]:,.0f}")
     return out
 
 

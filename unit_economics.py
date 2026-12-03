@@ -234,6 +234,22 @@ def _pl_lines(rows, out):
     return out
 
 
+def xero_get(url, h, params):
+    """GET from Xero with retries on timeouts and rate limits. Returns the response, or None."""
+    for attempt in range(4):
+        try:
+            r = requests.get(url, headers=h, params=params, timeout=90)
+        except requests.exceptions.RequestException as e:
+            print(f"  Xero request failed ({type(e).__name__}), retrying...")
+            time.sleep(10 * (attempt + 1))
+            continue
+        if r.status_code == 429 or r.status_code >= 500:
+            time.sleep(int(r.headers.get("Retry-After", 10 * (attempt + 1))))
+            continue
+        return r
+    return None
+
+
 def xero_headers(token):
     return {"Authorization": f"Bearer {token}", "xero-tenant-id": xero_tenant(token), "Accept": "application/json"}
 
@@ -248,10 +264,10 @@ def gross_margins(months, token):
     out = {}
     print("Fetching Xero P&L...")
     for a, b in months:
-        r = requests.get("https://api.xero.com/api.xro/2.0/Reports/ProfitAndLoss", headers=h, timeout=60,
-                         params={"fromDate": a.isoformat(), "toDate": b.isoformat()})
-        if r.status_code != 200:
-            sys.exit(f"Xero P&L error {r.status_code}: {r.text[:300]}")
+        r = xero_get("https://api.xero.com/api.xro/2.0/Reports/ProfitAndLoss", h,
+                     {"fromDate": a.isoformat(), "toDate": b.isoformat()})
+        if r is None or r.status_code != 200:
+            sys.exit(f"Xero P&L error {getattr(r, 'status_code', 'timeout')}: {getattr(r, 'text', '')[:300]}")
         lines = _pl_lines(r.json()["Reports"][0].get("Rows"), {})
         income = lines.get("total trading income") or lines.get("total income")
         gp = lines.get("gross profit")
@@ -273,14 +289,11 @@ def net_profits(token, ranges):
     out = {}
     print(f"Fetching Xero net profit for {len(ranges)} weeks/months...")
     for a, b in ranges:
-        r = requests.get("https://api.xero.com/api.xro/2.0/Reports/ProfitAndLoss", headers=h, timeout=60,
-                         params={"fromDate": a.isoformat(), "toDate": b.isoformat()})
-        if r.status_code == 429:
-            time.sleep(int(r.headers.get("Retry-After", 60)))
-            r = requests.get("https://api.xero.com/api.xro/2.0/Reports/ProfitAndLoss", headers=h, timeout=60,
-                             params={"fromDate": a.isoformat(), "toDate": b.isoformat()})
-        if r.status_code != 200:
-            sys.exit(f"Xero P&L error {r.status_code}: {r.text[:300]}")
+        r = xero_get("https://api.xero.com/api.xro/2.0/Reports/ProfitAndLoss", h,
+                     {"fromDate": a.isoformat(), "toDate": b.isoformat()})
+        if r is None or r.status_code != 200:
+            warn(f"Xero net profit {a} to {b} failed ({getattr(r, 'status_code', 'timeout')}) - left blank")
+            continue
         lines = _pl_lines(r.json()["Reports"][0].get("Rows"), {})
         if "net profit" in lines:
             out[(a, b)] = lines["net profit"]
@@ -297,9 +310,12 @@ def xero_invoices(token, since):
     out, page = [], 1
     print("Fetching Xero invoices...")
     while True:
-        r = requests.get("https://api.xero.com/api.xro/2.0/Invoices", headers=h, timeout=60, params={
+        r = xero_get("https://api.xero.com/api.xro/2.0/Invoices", h, {
             "where": f'Type=="ACCREC" AND Date>=DateTime({since.year},{since.month},{since.day})',
             "Statuses": "AUTHORISED,PAID", "summaryOnly": "true", "page": page})
+        if r is None:
+            warn("Xero invoices timed out - Revenue / Unrecovered debt % left blank")
+            return None
         if r.status_code in (401, 403):
             warn(f"Xero refused invoice access ({r.status_code}) - re-authorise with invoices: {xero_auth_url()}")
             return None

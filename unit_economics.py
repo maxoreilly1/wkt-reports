@@ -304,7 +304,7 @@ def _cos_nonlabour(rows):
     return total
 
 
-def gross_margins(months, token, nonlabour=None):
+def gross_margins(months, token, nonlabour=None, income_by_month=None):
     """months: [(first_day, last_day)] -> {(y, m): margin}. Falls back to the weekly report's margin.
     If `nonlabour` (a dict) is given, it's filled with {(y, m): non-labour cost of sales / income}."""
     if not token:
@@ -328,6 +328,8 @@ def gross_margins(months, token, nonlabour=None):
             nl = _cos_nonlabour(rows) / income
             if nonlabour is not None:
                 nonlabour[(a.year, a.month)] = nl
+            if income_by_month is not None:
+                income_by_month[(a.year, a.month)] = income
             print(f"  {a:%b %Y}: income ${income:,.0f}, GP ${gp:,.0f}, GM {gp / income:.1%}, "
                   f"non-labour costs {nl:.1%}")
         else:
@@ -672,10 +674,10 @@ def blocks(eps, spend, gm_by_month, ret_by_month, tech, invoices, net, today):
 # ── GP to Total Cost (staff) ─────────────────────────────────────────────────
 def payroll_costs(token):
     """Daily total cost per person from posted Xero pay runs (cached; posted runs don't change).
-    Returns ({norm_name: {date: $}}, first pay date) or (None, None) if payroll can't be read."""
+    Returns ({norm_name: {date: $}}, first pay date, last paid date) or (None, None, None)."""
     if not token:
         warn("Xero not connected - GP to Total Cost tab skipped")
-        return None, None
+        return None, None, None
     h = xero_headers(token)
     base = "https://api.xero.com/payroll.xro/1.0"
     cache = {}
@@ -689,7 +691,7 @@ def payroll_costs(token):
         if r is None or r.status_code in (401, 403):
             warn(f"Xero refused payroll access ({getattr(r, 'status_code', 'timeout')}) - GP to Total Cost tab "
                  f"skipped. Re-authorise: {xero_auth_url()}")
-            return None, None
+            return None, None, None
         if r.status_code != 200:
             sys.exit(f"Xero PayRuns error {r.status_code}: {r.text[:300]}")
         batch = r.json().get("PayRuns", [])
@@ -722,10 +724,11 @@ def payroll_costs(token):
     with open(PAYROLL_CACHE, "w") as f:
         json.dump(cache, f)
     print(f"  {len(cache)} pay runs ({new} new)")
-    daily, first = defaultdict(lambda: defaultdict(float)), None
+    daily, first, last = defaultdict(lambda: defaultdict(float)), None, None
     for ps, pe, slips in cache.values():
         ps, pe = date.fromisoformat(ps), date.fromisoformat(pe)
         first = min(first or ps, ps)
+        last = max(last or pe, pe)
         days = (pe - ps).days + 1
         for name, wages, sup in slips:
             cost = wages * (1 + WORKERS_COMP + PAYROLL_TAX) + sup
@@ -733,7 +736,7 @@ def payroll_costs(token):
             while d <= pe:                              # spread each pay run evenly over its days
                 daily[norm_name(name)][d] += cost / days
                 d += timedelta(days=1)
-    return daily, first
+    return daily, first, last
 
 
 def booking_log(gc, today):
@@ -771,8 +774,23 @@ def month_val(dct, d):
     return v if v is not None else (dct[min(dct)] if dct else None)
 
 
-def gp_blocks(sm8, daily_cost, first_pay, bookings, gm_by_month, nl_by_month, today):
-    """Rows for the GP to Total Cost tab: lifetime, monthly, weekly."""
+def trailing_nonlabour(nl_by_month, income_by_month, months=12):
+    """Non-labour cost % over the 12 months to each month (chemicals are bought in bulk, so a single month
+    swings wildly; the 12-month figure reflects what jobs actually use)."""
+    out = {}
+    keys = sorted(nl_by_month)
+    for i, k in enumerate(keys):
+        win = keys[max(0, i - months + 1): i + 1]
+        inc = sum(income_by_month.get(w, 0) for w in win)
+        cost = sum(nl_by_month[w] * income_by_month.get(w, 0) for w in win)
+        if inc:
+            out[k] = cost / inc
+    return out
+
+
+def gp_blocks(sm8, daily_cost, first_pay, paid_to, bookings, gm_by_month, nl_by_month, today):
+    """Rows for the GP to Total Cost tab: lifetime, monthly, weekly. Every period stops at the last day
+    covered by a posted pay run, so cost and gross profit always cover the same days."""
     staff_uuid = {}
     for st in sm8["staff"]:                             # active and past staff
         staff_uuid.setdefault(norm_name(wr.staff_name(st)), st.get("uuid"))
@@ -800,6 +818,9 @@ def gp_blocks(sm8, daily_cost, first_pay, bookings, gm_by_month, nl_by_month, to
 
     def person(p, frm, to):
         """(revenue, GP, cost) for one person over [frm, to]; GP None where it can't be measured."""
+        to = min(to, paid_to)
+        if frm > to:
+            return None
         is_tech = p["group"].startswith("Tech")
         if not is_tech:
             frm = max(frm, REP_FROM)
@@ -844,9 +865,13 @@ def gp_blocks(sm8, daily_cost, first_pay, bookings, gm_by_month, nl_by_month, to
         return out
 
     months, weeks, _ = periods(today)
+    tag = lambda lab, b: lab.replace(" (MTD)", "").replace(" (WTD)", "") + (f" (to {paid_to:%d %b})" if b > paid_to else "")
+    months = [(tag(lab, b), a, b) for lab, a, b in months if a <= paid_to]
+    weeks = [(tag(lab, b), a, b) for lab, a, b in weeks if a <= paid_to]
     life_from = first_pay or START
-    life = rows_for(f"Lifetime (since {life_from:%b %Y})", life_from, today)
-    return [("LIFETIME (each person from their first pay run; phone team from 25 Nov 2026)", life),
+    life = rows_for(f"Lifetime (since {life_from:%b %Y})", life_from, paid_to)
+    return [(f"LIFETIME (each person from their first pay run; phone team from 25 Nov 2026). "
+             f"Paid up to {paid_to:%d %b %Y}", life),
             ("MONTHLY", [r for lab, a, b in months for r in rows_for(lab, a, b)]),
             ("WEEKLY (Sat-Fri)", [r for lab, a, b in weeks for r in rows_for(lab, a, b)])]
 
@@ -858,13 +883,15 @@ GP_NOTES = [
     "(WorkCover Qld industry rate for pest control, 2026-27). Payroll tax $0 (under the QLD threshold). Each pay "
     "run is spread evenly over its days.",
     "Technicians: gross profit = revenue (ex GST) of jobs they marked complete, minus non-labour costs (Xero cost "
-    "of sales excluding wages and super, as a % of revenue that month). Their own wage is only in Total cost. "
-    "Guide: 3.5-4.5.",
+    "of sales excluding wages and super, as a % of revenue over the 12 months to that month, because chemicals "
+    "are bought in bulk). Their own wage is only in Total cost. Guide: 3.5-4.5.",
     "Phone team: gross profit = revenue (ex GST) of jobs they booked (Sales Dashboard booking log, cancellations "
     "removed) x Xero gross margin % that month, which already takes out materials and tech wages. Counted from "
     "25 Nov 2026. Guide: 5-10.",
     "Techs and phone team use different gross profit, so compare techs with techs and reps with reps. A job counts "
     "for both the tech who did it and the rep who booked it. Owners and customer service are not included.",
+    "Every period stops at the last day paid in Xero payroll, so cost and gross profit cover the same days. "
+    "Commission paid in one pay run lands in that week, so monthly figures are steadier than weekly.",
 ]
 
 
@@ -922,13 +949,13 @@ def main():
     spend = {"Facebook": meta_spend(SPEND_FROM, today), "Google": google_spend(gc, SPEND_FROM, today)}
 
     xtoken = xero_access_token()
-    daily_cost, first_pay = payroll_costs(xtoken)
+    daily_cost, first_pay, paid_to = payroll_costs(xtoken)
     complete, m = [], min(START, (first_pay or START).replace(day=1))   # back to the first pay run
     while wr.add_months(m, 1) <= today.replace(day=1):
         complete.append((m, wr.add_months(m, 1) - timedelta(days=1)))
         m = wr.add_months(m, 1)
-    nl_by_month = {}
-    gm_by_month = gross_margins(complete, xtoken, nl_by_month)
+    nl_by_month, income_by_month = {}, {}
+    gm_by_month = gross_margins(complete, xtoken, nl_by_month, income_by_month)
     invoices = xero_invoices(xtoken, SPEND_FROM)
     months_p, weeks_p, _ = periods(today)
     net = net_profits(xtoken, [(a, b) for _, a, b in months_p + weeks_p])
@@ -947,7 +974,8 @@ def main():
     gp_blks = None
     if daily_cost is not None:
         print("Working out GP to Total Cost...")
-        gp_blks = gp_blocks(sm8, daily_cost, first_pay, booking_log(gc, today), gm_by_month, nl_by_month, today)
+        gp_blks = gp_blocks(sm8, daily_cost, first_pay, min(paid_to, today), booking_log(gc, today), gm_by_month,
+                            trailing_nonlabour(nl_by_month, income_by_month), today)
 
     note = f"Updated {datetime.now(BNE):%d %b %Y %H:%M}. Rewritten every run: don't type in this tab."
     if WARNINGS:

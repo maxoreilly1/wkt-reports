@@ -115,8 +115,9 @@ STAFF = [
 TECH_GROUPS  = ["Tech: termite + general pest", "Tech: general pest", "Tech: unqualified"]
 PHONE_GROUPS = ["Phone: inbound closer", "Phone: senior outbound", "Phone: junior outbound"]
 GP_TAB = "GP to Total Cost"
-GP_HEADER = ["Period", "Group", "Employee", "Revenue ex GST", "Gross profit", "Total cost", "GP to Total Cost"]
-GP_FMT = [None, None, None, "$", "$", "$", "1"]
+GP_HEADER = ["Period", "Group", "Employee", "Paid to", "Revenue ex GST", "Gross profit", "Total cost",
+             "GP to Total Cost"]
+GP_FMT = [None, None, None, None, "$", "$", "$", "1"]
 SM8_REPLY_SENDER   = "messaging-service@post.servicem8.com"
 REPLY_CACHE        = os.path.join(HERE, "sm8_replies_cache.json")
 BNE                = timezone(timedelta(hours=10))
@@ -816,9 +817,14 @@ def gp_blocks(sm8, daily_cost, first_pay, paid_to, bookings, gm_by_month, nl_by_
     for d, rep, rev in bookings:
         rep_rev[rep][d] += rev
 
+    last_paid = {}
+    for p in people:
+        days = [d for k in p["cost_keys"] for d in daily_cost.get(k, {})]
+        last_paid[p["name"]] = min(max(days), paid_to) if days else paid_to
+
     def person(p, frm, to):
-        """(revenue, GP, cost) for one person over [frm, to]; GP None where it can't be measured."""
-        to = min(to, paid_to)
+        """(revenue, GP, cost, paid to) for one person over [frm, to], stopping at their own last paid day."""
+        to = min(to, last_paid[p["name"]])
         if frm > to:
             return None
         is_tech = p["group"].startswith("Tech")
@@ -843,7 +849,7 @@ def gp_blocks(sm8, daily_cost, first_pay, paid_to, bookings, gm_by_month, nl_by_
                         gp += v * (month_val(gm_by_month, d) or 0)
         if not cost and not rev:
             return None
-        return rev, gp, cost
+        return rev, gp, cost, to
 
     def rows_for(label, frm, to):
         out = []
@@ -856,22 +862,20 @@ def gp_blocks(sm8, daily_cost, first_pay, paid_to, bookings, gm_by_month, nl_by_
                     continue
                 gs = [sum(v[i] for _, v in members) for i in range(3)]
                 tot = [a + b for a, b in zip(tot, gs)]
-                block.append([label, g, "", gs[0], gs[1], gs[2], gs[1] / gs[2] if gs[2] else None])
-                block += [[label, "", p["name"], v[0], v[1], v[2], v[1] / v[2] if v[2] else None]
+                block.append([label, g, "", "", gs[0], gs[1], gs[2], gs[1] / gs[2] if gs[2] else None])
+                block += [[label, "", p["name"], f"{v[3]:%d %b}", v[0], v[1], v[2], v[1] / v[2] if v[2] else None]
                           for p, v in members]
             if block:
-                out.append([label, top, "", tot[0], tot[1], tot[2], tot[1] / tot[2] if tot[2] else None])
+                out.append([label, top, "", "", tot[0], tot[1], tot[2], tot[1] / tot[2] if tot[2] else None])
                 out += block
         return out
 
     months, weeks, _ = periods(today)
-    tag = lambda lab, b: lab.replace(" (MTD)", "").replace(" (WTD)", "") + (f" (to {paid_to:%d %b})" if b > paid_to else "")
-    months = [(tag(lab, b), a, b) for lab, a, b in months if a <= paid_to]
-    weeks = [(tag(lab, b), a, b) for lab, a, b in weeks if a <= paid_to]
+    months = [(lab, a, b) for lab, a, b in months if a <= paid_to]
+    weeks = [(lab, a, b) for lab, a, b in weeks if a <= paid_to]
     life_from = first_pay or START
     life = rows_for(f"Lifetime (since {life_from:%b %Y})", life_from, paid_to)
-    return [(f"LIFETIME (each person from their first pay run; phone team from 25 Nov 2026). "
-             f"Paid up to {paid_to:%d %b %Y}", life),
+    return [("LIFETIME (each person from their first pay run; phone team from 25 Nov 2026)", life),
             ("MONTHLY", [r for lab, a, b in months for r in rows_for(lab, a, b)]),
             ("WEEKLY (Sat-Fri)", [r for lab, a, b in weeks for r in rows_for(lab, a, b)])]
 
@@ -890,7 +894,8 @@ GP_NOTES = [
     "25 Nov 2026. Guide: 5-10.",
     "Techs and phone team use different gross profit, so compare techs with techs and reps with reps. A job counts "
     "for both the tech who did it and the rep who booked it. Owners and customer service are not included.",
-    "Every period stops at the last day paid in Xero payroll, so cost and gross profit cover the same days. "
+    "Each person's figures stop at the last day they've been paid in Xero payroll ('Paid to'), so cost and gross "
+    "profit cover the same days. "
     "Commission paid in one pay run lands in that week, so monthly figures are steadier than weekly.",
 ]
 

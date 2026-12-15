@@ -6,6 +6,9 @@ Everything is recomputed from scratch, so lifetime retention (and LTGP) for olde
 rising as late returns land. Sections, newest first: monthly, weekly (Sat-Fri), daily (last 60
 days). Each period has a Facebook, Google and Total row; tech metrics are on the Total row.
 
+A second tab, "GP to Total Cost", shows gross profit per employee and staff group against what
+they cost (lifetime, monthly, weekly). The plain-English method is written at the top of that tab.
+
 Run (from ~/wkt-reports):
     ~/venv/bin/python unit_economics.py                   # pull everything, rewrite the sheet
     ~/venv/bin/python unit_economics.py --test            # print, change nothing
@@ -86,7 +89,34 @@ RC_CACHE           = os.path.join(HERE, "rc_calls_cache.json")
 XERO_TOKENS        = os.path.join(HERE, "xero_tokens.json")
 XERO_REDIRECT      = os.getenv("XERO_REDIRECT_URI", "https://localhost")
 XERO_SCOPES        = os.getenv("XERO_SCOPES", "offline_access accounting.reports.profitandloss.read "
-                                              "accounting.invoices.read")
+                                              "accounting.invoices.read payroll.payruns.read payroll.payslip.read")
+PAYROLL_CACHE      = os.path.join(HERE, "payroll_cache.json")
+DEMAND_SHEET       = os.getenv("DEMAND_SHEET_ID", "1ZYlZqqL2fNN1--t282adwLe1vnUfaEUIOjsaQDViWjU")
+BOOKING_LOG_TAB    = "Sales Dashboard"
+REP_FROM           = date(2026, 11, 25)          # booking credit per rep exists from here
+WORKERS_COMP       = 0.02563                     # WorkCover Qld 2026-27, WIC 731204 Building Pest Control. Update each July
+PAYROLL_TAX        = 0.0                         # under the QLD threshold (Dec 2026)
+LABOUR_WORDS       = ("wage", "salar", "super", "payroll", "workcover", "workers comp", "workers' comp")
+
+# Staff in the GP to Total Cost tab. Owners and customer service are left out on purpose.
+# (group, name shown, names on Xero payslips, names in ServiceM8 / the Sales Dashboard booking log)
+STAFF = [
+    ("Tech: termite + general pest", "Sam Dickinson", ["Sam Dickinson"], ["Sam Dickinson"]),
+    ("Tech: termite + general pest", "Hayden Johnston", ["Hayden Johnson", "Hayden Johnston"], ["Hayden Johnston", "Hayden Johnson"]),
+    ("Tech: termite + general pest", "Lee McCarthy", ["Lee McCarthy"], ["Lee McCarthy"]),
+    ("Tech: termite + general pest", "Greg Edwards", ["Greg Edwards"], ["Greg Edwards"]),
+    ("Tech: termite + general pest", "Ethan McDougall", ["Ethan McDougall", "Ethan Mcdougall"], ["Ethan McDougall", "Ethan Mcdougall"]),
+    ("Tech: termite + general pest", "Dominic Richardson", ["Dominic Richardson"], ["Dominic Richardson"]),
+    ("Tech: termite + general pest", "Archie Organon", ["Erchambald Organon", "Archie Organon"], ["Archie Organon", "Erchambald Organon"]),
+    ("Tech: general pest", "Lee Steinel", ["Lee Steinel", "Lee Steindl"], ["Lee Steindl", "Lee Steinel"]),
+    ("Phone: inbound closer", "Nathan Jensen", ["Nathan Jensen"], ["Nathan Jensen"]),
+    ("Phone: senior outbound", "Jesse Lal", ["Jesse Lal", "Jesse Lyle"], ["Jesse Lal", "Jesse Lyle"]),
+]
+TECH_GROUPS  = ["Tech: termite + general pest", "Tech: general pest", "Tech: unqualified"]
+PHONE_GROUPS = ["Phone: inbound closer", "Phone: senior outbound", "Phone: junior outbound"]
+GP_TAB = "GP to Total Cost"
+GP_HEADER = ["Period", "Group", "Employee", "Revenue ex GST", "Gross profit", "Total cost", "GP to Total Cost"]
+GP_FMT = [None, None, None, "$", "$", "$", "1"]
 SM8_REPLY_SENDER   = "messaging-service@post.servicem8.com"
 REPLY_CACHE        = os.path.join(HERE, "sm8_replies_cache.json")
 BNE                = timezone(timedelta(hours=10))
@@ -254,8 +284,29 @@ def xero_headers(token):
     return {"Authorization": f"Bearer {token}", "xero-tenant-id": xero_tenant(token), "Accept": "application/json"}
 
 
-def gross_margins(months, token):
-    """months: [(first_day, last_day)] -> {(y, m): margin}. Falls back to the weekly report's margin."""
+def _cos_nonlabour(rows):
+    """Sum of cost of sales lines that aren't wages, super or other labour."""
+    total = 0.0
+    for sec in rows or []:
+        if "cost of sales" not in (sec.get("Title") or "").lower():
+            continue
+        for row in sec.get("Rows") or []:
+            cells = row.get("Cells") or []
+            if row.get("RowType") != "Row" or len(cells) < 2:
+                continue
+            label = (cells[0].get("Value") or "").lower()
+            if any(w in label for w in LABOUR_WORDS):
+                continue
+            try:
+                total += float(cells[1].get("Value") or 0)
+            except ValueError:
+                pass
+    return total
+
+
+def gross_margins(months, token, nonlabour=None):
+    """months: [(first_day, last_day)] -> {(y, m): margin}. Falls back to the weekly report's margin.
+    If `nonlabour` (a dict) is given, it's filled with {(y, m): non-labour cost of sales / income}."""
     if not token:
         gm = wr.load_inputs().get("gross_margin", wr.DEFAULT_GROSS_MARGIN)
         warn(f"Xero not connected - using the weekly report's gross margin ({gm:.0%}) for every month")
@@ -268,12 +319,17 @@ def gross_margins(months, token):
                      {"fromDate": a.isoformat(), "toDate": b.isoformat()})
         if r is None or r.status_code != 200:
             sys.exit(f"Xero P&L error {getattr(r, 'status_code', 'timeout')}: {getattr(r, 'text', '')[:300]}")
-        lines = _pl_lines(r.json()["Reports"][0].get("Rows"), {})
+        rows = r.json()["Reports"][0].get("Rows")
+        lines = _pl_lines(rows, {})
         income = lines.get("total trading income") or lines.get("total income")
         gp = lines.get("gross profit")
         if income and gp is not None:
             out[(a.year, a.month)] = gp / income
-            print(f"  {a:%b %Y}: income ${income:,.0f}, GP ${gp:,.0f}, GM {gp / income:.1%}")
+            nl = _cos_nonlabour(rows) / income
+            if nonlabour is not None:
+                nonlabour[(a.year, a.month)] = nl
+            print(f"  {a:%b %Y}: income ${income:,.0f}, GP ${gp:,.0f}, GM {gp / income:.1%}, "
+                  f"non-labour costs {nl:.1%}")
         else:
             warn(f"Xero P&L {a:%b %Y}: no 'Gross Profit' / 'Total Trading Income' line found")
         time.sleep(1)                                   # Xero allows 60 calls a minute
@@ -613,6 +669,205 @@ def blocks(eps, spend, gm_by_month, ret_by_month, tech, invoices, net, today):
     return out
 
 
+# ── GP to Total Cost (staff) ─────────────────────────────────────────────────
+def payroll_costs(token):
+    """Daily total cost per person from posted Xero pay runs (cached; posted runs don't change).
+    Returns ({norm_name: {date: $}}, first pay date) or (None, None) if payroll can't be read."""
+    if not token:
+        warn("Xero not connected - GP to Total Cost tab skipped")
+        return None, None
+    h = xero_headers(token)
+    base = "https://api.xero.com/payroll.xro/1.0"
+    cache = {}
+    if os.path.exists(PAYROLL_CACHE):
+        with open(PAYROLL_CACHE) as f:
+            cache = json.load(f)
+    print("Fetching Xero pay runs...")
+    runs, page = [], 1
+    while True:
+        r = xero_get(f"{base}/PayRuns", h, {"page": page})
+        if r is None or r.status_code in (401, 403):
+            warn(f"Xero refused payroll access ({getattr(r, 'status_code', 'timeout')}) - GP to Total Cost tab "
+                 f"skipped. Re-authorise: {xero_auth_url()}")
+            return None, None
+        if r.status_code != 200:
+            sys.exit(f"Xero PayRuns error {r.status_code}: {r.text[:300]}")
+        batch = r.json().get("PayRuns", [])
+        runs += batch
+        if len(batch) < 100:
+            break
+        page += 1
+
+    def xdate(v):                                       # /Date(1696118400000+0000)/ or ISO
+        v = v or ""
+        if v.startswith("/Date("):
+            return datetime.fromtimestamp(int(v[6:].split("+")[0].split(")")[0]) / 1000, timezone.utc).date()
+        return date.fromisoformat(v[:10])
+
+    new = 0
+    for run in runs:
+        rid = run.get("PayRunID")
+        if run.get("PayRunStatus") != "POSTED" or rid in cache:
+            continue
+        r = xero_get(f"{base}/PayRuns/{rid}", h, None)
+        if r is None or r.status_code != 200:
+            warn(f"Xero pay run {rid} couldn't be read - skipped this run")
+            continue
+        slips = [[f"{s.get('FirstName', '')} {s.get('LastName', '')}", float(s.get("Wages") or 0),
+                  float(s.get("Super") or 0)] for s in r.json()["PayRuns"][0].get("Payslips", [])]
+        cache[rid] = [xdate(run["PayRunPeriodStartDate"]).isoformat(),
+                      xdate(run["PayRunPeriodEndDate"]).isoformat(), slips]
+        new += 1
+        time.sleep(1.1)
+    with open(PAYROLL_CACHE, "w") as f:
+        json.dump(cache, f)
+    print(f"  {len(cache)} pay runs ({new} new)")
+    daily, first = defaultdict(lambda: defaultdict(float)), None
+    for ps, pe, slips in cache.values():
+        ps, pe = date.fromisoformat(ps), date.fromisoformat(pe)
+        first = min(first or ps, ps)
+        days = (pe - ps).days + 1
+        for name, wages, sup in slips:
+            cost = wages * (1 + WORKERS_COMP + PAYROLL_TAX) + sup
+            d = ps
+            while d <= pe:                              # spread each pay run evenly over its days
+                daily[norm_name(name)][d] += cost / days
+                d += timedelta(days=1)
+    return daily, first
+
+
+def booking_log(gc, today):
+    """Sales Dashboard booking log -> [(date, rep name normalised, revenue ex GST)], cancellations dropped."""
+    try:
+        rows = gc.open_by_key(DEMAND_SHEET).worksheet(BOOKING_LOG_TAB).get_values("A4:G")
+    except Exception as e:                                                       # noqa: BLE001
+        warn(f"Can't read the Sales Dashboard booking log ({e}) - phone team GP left blank")
+        return []
+    out = []
+    for r in rows:
+        if len(r) < 7 or r[6].strip().lower() != "booked":
+            continue
+        try:
+            d = datetime.strptime(f"{r[0].strip()} {today.year}", "%a %d %b %Y").date()
+        except ValueError:
+            try:                                        # weekday doesn't match this year: try last year
+                d = datetime.strptime(f"{r[0].strip()[4:]} {today.year - 1}", "%d %b %Y").date()
+            except ValueError:
+                continue
+        if d > today:
+            d = d.replace(year=d.year - 1)
+        try:
+            rev = float(r[5].replace("$", "").replace(",", "") or 0) / GST
+        except ValueError:
+            continue
+        out.append((d, norm_name(r[2]), rev))
+    print(f"  {len(out)} bookings in the Sales Dashboard log")
+    return out
+
+
+def month_val(dct, d):
+    """Value for d's month, else the latest earlier month, else the earliest month there is."""
+    v = latest(dct, d)
+    return v if v is not None else (dct[min(dct)] if dct else None)
+
+
+def gp_blocks(sm8, daily_cost, first_pay, bookings, gm_by_month, nl_by_month, today):
+    """Rows for the GP to Total Cost tab: lifetime, monthly, weekly."""
+    staff_uuid = {}
+    for st in sm8["staff"]:                             # active and past staff
+        staff_uuid.setdefault(norm_name(wr.staff_name(st)), st.get("uuid"))
+    people = []
+    for group, shown, xero_names, sm8_names in STAFF:
+        uuids = {staff_uuid[norm_name(n)] for n in sm8_names if norm_name(n) in staff_uuid}
+        keys = {norm_name(n) for n in xero_names}
+        if group.startswith("Tech") and not uuids:
+            warn(f"GP to Total Cost: {shown} not found in ServiceM8 staff")
+        if not any(k in daily_cost for k in keys):
+            warn(f"GP to Total Cost: {shown} not found on any Xero payslip")
+        people.append({"group": group, "name": shown, "uuids": uuids, "cost_keys": keys,
+                       "log_keys": {norm_name(n) for n in sm8_names}})
+
+    tech_rev = defaultdict(lambda: defaultdict(float))  # uuid -> date -> revenue ex GST
+    for j in sm8["job"]:
+        u = j.get("completion_actioned_by_uuid")
+        if u and wr.is_active(j) and (j.get("status") or "").lower() == "completed":
+            cd = wr.parse_date(j.get("completion_date"))
+            if cd:
+                tech_rev[u][cd] += float(j.get("total_invoice_amount") or 0) / GST
+    rep_rev = defaultdict(lambda: defaultdict(float))   # log name -> date -> revenue ex GST
+    for d, rep, rev in bookings:
+        rep_rev[rep][d] += rev
+
+    def person(p, frm, to):
+        """(revenue, GP, cost) for one person over [frm, to]; GP None where it can't be measured."""
+        is_tech = p["group"].startswith("Tech")
+        if not is_tech:
+            frm = max(frm, REP_FROM)
+            if frm > to:
+                return None
+        cost = sum(v for k in p["cost_keys"] for d, v in daily_cost.get(k, {}).items() if frm <= d <= to)
+        rev = gp = 0.0
+        if is_tech:
+            for u in p["uuids"]:
+                for d, v in tech_rev[u].items():
+                    if frm <= d <= to:
+                        rev += v
+                        nl = month_val(nl_by_month, d)
+                        gp += v * (1 - (nl or 0))
+        else:
+            for k in p["log_keys"]:
+                for d, v in rep_rev[k].items():
+                    if frm <= d <= to:
+                        rev += v
+                        gp += v * (month_val(gm_by_month, d) or 0)
+        if not cost and not rev:
+            return None
+        return rev, gp, cost
+
+    def rows_for(label, frm, to):
+        out = []
+        for top, groups in (("Technicians (all)", TECH_GROUPS), ("Phone team (all)", PHONE_GROUPS)):
+            block, tot = [], [0.0, 0.0, 0.0]
+            for g in groups:
+                members = [(p, person(p, frm, to)) for p in people if p["group"] == g]
+                members = [(p, v) for p, v in members if v]
+                if not members:
+                    continue
+                gs = [sum(v[i] for _, v in members) for i in range(3)]
+                tot = [a + b for a, b in zip(tot, gs)]
+                block.append([label, g, "", gs[0], gs[1], gs[2], gs[1] / gs[2] if gs[2] else None])
+                block += [[label, "", p["name"], v[0], v[1], v[2], v[1] / v[2] if v[2] else None]
+                          for p, v in members]
+            if block:
+                out.append([label, top, "", tot[0], tot[1], tot[2], tot[1] / tot[2] if tot[2] else None])
+                out += block
+        return out
+
+    months, weeks, _ = periods(today)
+    life_from = first_pay or START
+    life = rows_for(f"Lifetime (since {life_from:%b %Y})", life_from, today)
+    return [("LIFETIME (each person from their first pay run; phone team from 25 Nov 2026)", life),
+            ("MONTHLY", [r for lab, a, b in months for r in rows_for(lab, a, b)]),
+            ("WEEKLY (Sat-Fri)", [r for lab, a, b in weeks for r in rows_for(lab, a, b)])]
+
+
+GP_NOTES = [
+    "GP to Total Cost = gross profit an employee generated / what they cost. 4.0 means $4 of gross profit for "
+    "every $1 they cost. Rewritten every morning: don't type in this tab.",
+    "Total cost = wages (incl. commission) + super from Xero payslips + workers' comp at 2.563% of wages "
+    "(WorkCover Qld industry rate for pest control, 2026-27). Payroll tax $0 (under the QLD threshold). Each pay "
+    "run is spread evenly over its days.",
+    "Technicians: gross profit = revenue (ex GST) of jobs they marked complete, minus non-labour costs (Xero cost "
+    "of sales excluding wages and super, as a % of revenue that month). Their own wage is only in Total cost. "
+    "Guide: 3.5-4.5.",
+    "Phone team: gross profit = revenue (ex GST) of jobs they booked (Sales Dashboard booking log, cancellations "
+    "removed) x Xero gross margin % that month, which already takes out materials and tech wages. Counted from "
+    "25 Nov 2026. Guide: 5-10.",
+    "Techs and phone team use different gross profit, so compare techs with techs and reps with reps. A job counts "
+    "for both the tech who did it and the rep who booked it. Owners and customer service are not included.",
+]
+
+
 # ── Output ────────────────────────────────────────────────────────────────────
 def fmt_cell(v, f):
     if v is None or v == "":
@@ -623,19 +878,20 @@ def fmt_cell(v, f):
     return {"$": money, "%": f"{v:.0%}", "2": f"{v:.2f}", "1": f"{v:.1f}"}.get(f, f"{v:,.0f}")
 
 
-def write_tab(sh, blks, note):
+def write_tab(sh, blks, note, tab=TAB, header=HEADER, fmt=FMT):
+    """note: a line of text, or a list of lines (one per row)."""
     import gspread
     try:
-        ws = sh.worksheet(TAB)
+        ws = sh.worksheet(tab)
     except gspread.WorksheetNotFound:
-        ws = sh.add_worksheet(title=TAB, rows=100, cols=len(HEADER))
-    values = [[note]]
+        ws = sh.add_worksheet(title=tab, rows=100, cols=len(header))
+    values = [[n] for n in ([note] if isinstance(note, str) else note)]
     for heading, rows in blks:
-        values += [[], [heading], HEADER] + [[fmt_cell(v, f) for v, f in zip(r, FMT)] for r in rows]
+        values += [[], [heading], header] + [[fmt_cell(v, f) for v, f in zip(r, fmt)] for r in rows]
     ws.clear()
-    ws.resize(rows=len(values) + 5, cols=len(HEADER))
+    ws.resize(rows=len(values) + 5, cols=len(header))
     ws.update(values=values, range_name="A1", value_input_option="USER_ENTERED")
-    print(f"Wrote tab '{TAB}' ({len(values)} rows)")
+    print(f"Wrote tab '{tab}' ({len(values)} rows)")
 
 
 # ── Main ──────────────────────────────────────────────────────────────────────
@@ -665,12 +921,14 @@ def main():
 
     spend = {"Facebook": meta_spend(SPEND_FROM, today), "Google": google_spend(gc, SPEND_FROM, today)}
 
-    complete, m = [], START
+    xtoken = xero_access_token()
+    daily_cost, first_pay = payroll_costs(xtoken)
+    complete, m = [], min(START, (first_pay or START).replace(day=1))   # back to the first pay run
     while wr.add_months(m, 1) <= today.replace(day=1):
         complete.append((m, wr.add_months(m, 1) - timedelta(days=1)))
         m = wr.add_months(m, 1)
-    xtoken = xero_access_token()
-    gm_by_month = gross_margins(complete, xtoken)
+    nl_by_month = {}
+    gm_by_month = gross_margins(complete, xtoken, nl_by_month)
     invoices = xero_invoices(xtoken, SPEND_FROM)
     months_p, weeks_p, _ = periods(today)
     net = net_profits(xtoken, [(a, b) for _, a, b in months_p + weeks_p])
@@ -686,6 +944,10 @@ def main():
     print("Working out tech metrics...")
     tech = TechStats(sm8, wr.load_inputs().get("techs") or wr.DEFAULT_TECHS, today)
     blks = blocks(eps, spend, gm_by_month, ret_by_month, tech, invoices, net, today)
+    gp_blks = None
+    if daily_cost is not None:
+        print("Working out GP to Total Cost...")
+        gp_blks = gp_blocks(sm8, daily_cost, first_pay, booking_log(gc, today), gm_by_month, nl_by_month, today)
 
     note = f"Updated {datetime.now(BNE):%d %b %Y %H:%M}. Rewritten every run: don't type in this tab."
     if WARNINGS:
@@ -696,8 +958,19 @@ def main():
             print(f"\n{heading}\n  " + " | ".join(HEADER))
             for r in rows[:9]:
                 print("  " + " | ".join(str(fmt_cell(v, f)) for v, f in zip(r, FMT)))
+        for heading, rows in (gp_blks or [])[:2]:
+            print(f"\n{GP_TAB}: {heading}\n  " + " | ".join(GP_HEADER))
+            for r in rows[:16]:
+                print("  " + " | ".join(str(fmt_cell(v, f)) for v, f in zip(r, GP_FMT)))
         return
-    write_tab(gc.open_by_key(SHEET_ID), blks, note)
+    sh = gc.open_by_key(SHEET_ID)
+    write_tab(sh, blks, note)
+    if gp_blks is not None:
+        stamp = f"Updated {datetime.now(BNE):%d %b %Y %H:%M}."
+        gp_warn = [w.split("\n")[0] for w in WARNINGS if "GP to Total Cost" in w or "payroll" in w.lower()]
+        if gp_warn:
+            stamp += "  WARNINGS: " + " | ".join(gp_warn)
+        write_tab(sh, gp_blks, [stamp] + GP_NOTES, GP_TAB, GP_HEADER, GP_FMT)
 
 
 if __name__ == "__main__":

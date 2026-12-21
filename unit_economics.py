@@ -114,6 +114,12 @@ STAFF = [
 ]
 TECH_GROUPS  = ["Tech: termite + general pest", "Tech: general pest", "Tech: unqualified"]
 PHONE_GROUPS = ["Phone: inbound closer", "Phone: senior outbound", "Phone: junior outbound"]
+OWNER_TECHS        = ["Max Horvath"]             # owners who do jobs: count in tech capacity
+TRAINEE_FACTOR     = 0.7                         # a trainee halves job times, but drive time doesn't halve
+MIN_REV_PER_TECH_DAY = 1500                      # ex GST floor for capacity revenue per tech-day
+DCR_HIGH           = 1.1                         # two consecutive forecast months above this = demand signal
+BOOKING_WINDOW_HIGH = 7                          # business days from booking to job date
+FILL_HISTORY       = os.path.join(HERE, "fill_history.json")
 GP_TAB = "GP to Total Cost"
 GP_HEADER = ["Period", "Group", "Employee", "Paid to", "Revenue ex GST", "Gross profit", "Total cost",
              "GP to Total Cost"]
@@ -126,9 +132,9 @@ TAB = "Unit Economics"
 HEADER = ["Period", "Channel", "Spend", "Leads", "CPL", "Booked", "Throughput", "Reached", "Reached %",
           "Booked (reached)", "Conversion", "CAC", "ASP (<30 days)", "ASP (per year)", "GM", "GP", "GP:CAC",
           "Lifetime retention", "LTGP", "LTGP:CAC", "GP / lead (<30 days)", "LTGP / lead (per year)", "Revenue ex GST", "Net profit", "Tech utilisation",
-          f"% tech-days > ${DAY_REVENUE_TARGET:,}", "Unrecovered debt %"]
+          f"% tech-days > ${DAY_REVENUE_TARGET:,}", "Unrecovered debt %", "Booking window (days)"]
 FMT = [None, None, "$", "n", "$", "n", "2", "n", "%", "n", "2", "$", "$", "$", "%", "$", "1", "%", "$", "1",
-       "$", "$", "$", "$", "%", "%", "%"]
+       "$", "$", "$", "$", "%", "%", "%", "1"]
 
 WARNINGS = []
 
@@ -604,7 +610,7 @@ def latest(dct, d):
     return dct[max(keys)] if keys else None
 
 
-def row(label, ch, eps, spend, frm, to, gm, ret, tech, invoices, net):
+def row(label, ch, eps, spend, frm, to, gm, ret, tech, invoices, net, windows=()):
     chans = CHANNELS if ch == "Total" else [ch]
     pool = [e for e in eps if e["channel"] in chans and frm <= e["start"] <= to]
     leads = len(pool)
@@ -632,9 +638,11 @@ def row(label, ch, eps, spend, frm, to, gm, ret, tech, invoices, net):
     gp30_lead = (sum(vals) * gm - sp) / leads if sp is not None and gm is not None and leads else None
     ltgp_lead = (sum(yv) / (1 - ret) * gm - sp) / leads \
         if sp is not None and gm is not None and ret is not None and ret < 1 and leads else None
-    util = pct1500 = debt = revenue = profit = None
+    util = pct1500 = debt = revenue = profit = bwin = None
     if ch == "Total":
         util, pct1500 = tech.period(frm, to)
+        w = sorted(b for d, b in windows if frm <= d <= to)
+        bwin = (w[len(w) // 2] if len(w) % 2 else (w[len(w) // 2 - 1] + w[len(w) // 2]) / 2) if w else None
         profit = net.get((frm, to))
         if invoices is not None:
             inv = [x for x in invoices if frm <= x[0] <= to]
@@ -642,7 +650,7 @@ def row(label, ch, eps, spend, frm, to, gm, ret, tech, invoices, net):
             debt = sum(x[2] for x in inv) / tot if tot else None
             revenue = sum(x[3] for x in inv)
     return [label, ch, sp, leads, cpl, booked, thru, reached, rpct, rb, conv, cac, asp, spend12, gm, gp, gp_cac,
-            ret, ltgp, ratio, gp30_lead, ltgp_lead, revenue, profit, util, pct1500, debt]
+            ret, ltgp, ratio, gp30_lead, ltgp_lead, revenue, profit, util, pct1500, debt, bwin]
 
 
 def periods(today):
@@ -660,14 +668,15 @@ def periods(today):
     return months[::-1], weeks[::-1], days
 
 
-def blocks(eps, spend, gm_by_month, ret_by_month, tech, invoices, net, today):
+def blocks(eps, spend, gm_by_month, ret_by_month, tech, invoices, net, today, windows=()):
     months, weeks, days = periods(today)
     out = []
     for title, plist in (("MONTHLY", months), ("WEEKLY (Sat-Fri)", weeks), (f"DAILY (last {DAILY_DAYS} days)", days)):
         rows = []
         for label, a, b in plist:
             gm, ret = latest(gm_by_month, a), latest(ret_by_month, a)
-            rows += [row(label, ch, eps, spend, a, b, gm, ret, tech, invoices, net) for ch in CHANNELS + ["Total"]]
+            rows += [row(label, ch, eps, spend, a, b, gm, ret, tech, invoices, net, windows)
+                     for ch in CHANNELS + ["Total"]]
         out.append((title, rows))
     return out
 
@@ -741,7 +750,8 @@ def payroll_costs(token):
 
 
 def booking_log(gc, today):
-    """Sales Dashboard booking log -> [(date, rep name normalised, revenue ex GST)], cancellations dropped."""
+    """Sales Dashboard booking log -> [(booked date, rep name normalised, revenue ex GST, job date or None)],
+    cancellations dropped."""
     try:
         rows = gc.open_by_key(DEMAND_SHEET).worksheet(BOOKING_LOG_TAB).get_values("A4:G")
     except Exception as e:                                                       # noqa: BLE001
@@ -764,7 +774,13 @@ def booking_log(gc, today):
             rev = float(r[5].replace("$", "").replace(",", "") or 0) / GST
         except ValueError:
             continue
-        out.append((d, norm_name(r[2]), rev))
+        job = None
+        try:                                            # "Thu 17 Dec, 9:00 am" -> date on/after the booking
+            jd = datetime.strptime(f"{r[4].split(',')[0].strip()[4:]} {d.year}", "%d %b %Y").date()
+            job = jd if jd >= d else jd.replace(year=d.year + 1)
+        except (ValueError, IndexError):
+            pass
+        out.append((d, norm_name(r[2]), rev, job))
     print(f"  {len(out)} bookings in the Sales Dashboard log")
     return out
 
@@ -814,7 +830,7 @@ def gp_blocks(sm8, daily_cost, first_pay, paid_to, bookings, gm_by_month, nl_by_
             if cd:
                 tech_rev[u][cd] += float(j.get("total_invoice_amount") or 0) / GST
     rep_rev = defaultdict(lambda: defaultdict(float))   # log name -> date -> revenue ex GST
-    for d, rep, rev in bookings:
+    for d, rep, rev, *_ in bookings:
         rep_rev[rep][d] += rev
 
     last_paid = {}
@@ -900,6 +916,148 @@ GP_NOTES = [
 ]
 
 
+# ── Tech hiring signal ───────────────────────────────────────────────────────
+def qld_holidays(years):
+    try:
+        import holidays
+        return set(holidays.Australia(subdiv="QLD", years=list(years)).keys())
+    except ImportError:
+        warn("Python package 'holidays' not installed - public holidays not removed from working days "
+             "(run: ~/venv/bin/pip install holidays)")
+        return set()
+
+
+def business_days(a, b, hols):
+    """Working days after a, up to and including b (0 if same day or b before a)."""
+    n, d = 0, a
+    while d < b:
+        d += timedelta(days=1)
+        if d.weekday() < 5 and d not in hols:
+            n += 1
+    return n
+
+
+def booking_windows(bookings, hols):
+    """[(booked date, business days until the job)] for each booking with a job date."""
+    return [(d, business_days(d, job, hols)) for d, _, _, job in bookings if job]
+
+
+def hiring_signal(sm8, daily_cost, income_by_month, windows, today):
+    """Returns the 3 summary lines for the top of the Unit Economics tab."""
+    hols = qld_holidays(range(today.year - 1, today.year + 2))
+    # current techs: STAFF techs paid in the last 2 weeks (+ owners who do jobs)
+    staff_uuid = {}
+    for st in sm8["staff"]:
+        staff_uuid.setdefault(norm_name(wr.staff_name(st)), st.get("uuid"))
+    latest_pay = max((d for v in (daily_cost or {}).values() for d in v), default=None)
+    techs, equiv = {}, 0.0
+    for group, shown, xero_names, sm8_names in STAFF:
+        if not group.startswith("Tech"):
+            continue
+        paid = [d for n in xero_names for d in (daily_cost or {}).get(norm_name(n), {})]
+        if not paid or (latest_pay and max(paid) < latest_pay - timedelta(days=14)):
+            continue                                    # not paid recently = not on the team now
+        equiv += TRAINEE_FACTOR if group == "Tech: unqualified" else 1.0
+        for n in sm8_names:
+            if norm_name(n) in staff_uuid:
+                techs[staff_uuid[norm_name(n)]] = shown
+                break
+    for n in OWNER_TECHS:
+        if norm_name(n) in staff_uuid:
+            techs[staff_uuid[norm_name(n)]] = n
+            equiv += 1.0
+    if daily_cost is None:
+        warn("Payroll not available - tech count for the hiring signal taken from ServiceM8 activity only")
+        recent = {a.get("staff_uuid") for a in sm8["jobactivity"] if wr.is_active(a)
+                  and (wr.parse_dt(a.get("start_date")) or datetime.min).date() >= today - timedelta(days=14)}
+        techs = {u: n for u, n in techs.items() if u in recent}
+        equiv = len(techs)
+
+    # revenue per tech-day: actual, last 90 days, ex GST, floored
+    since = today - timedelta(days=90)
+    worked, rev = set(), 0.0
+    for a in sm8["jobactivity"]:
+        s = wr.parse_dt(a.get("start_date"))
+        if wr.is_active(a) and a.get("staff_uuid") in techs and s and since <= s.date() < today:
+            worked.add((a["staff_uuid"], s.date()))
+    for j in sm8["job"]:
+        u = j.get("completion_actioned_by_uuid")
+        cd = wr.parse_date(j.get("completion_date"))
+        if u in techs and cd and since <= cd < today and wr.is_active(j) and \
+                (j.get("status") or "").lower() == "completed":
+            rev += float(j.get("total_invoice_amount") or 0) / GST
+            worked.add((u, cd))
+    actual = rev / len(worked) if worked else 0.0
+    per_day = max(actual, MIN_REV_PER_TECH_DAY)
+
+    # DCR_90 for the next 3 months
+    keys = sorted(income_by_month)
+    growth = None
+    if len(keys) >= 24:
+        last12 = sum(income_by_month[k] for k in keys[-12:])
+        prev12 = sum(income_by_month[k] for k in keys[-24:-12])
+        growth = last12 / prev12 if prev12 else None
+    dcr = []
+    m = wr.add_months(today.replace(day=1), 1)
+    for _ in range(3):
+        ly = income_by_month.get((m.year - 1, m.month))
+        end = wr.add_months(m, 1) - timedelta(days=1)
+        wd = sum(1 for d in (m + timedelta(days=i) for i in range((end - m).days + 1))
+                 if d.weekday() < 5 and d not in hols)
+        cap = equiv * wd * per_day
+        dcr.append((m, ly * growth / cap if ly and growth and cap else None))
+        m = wr.add_months(m, 1)
+    demand_high = any(a[1] and b[1] and a[1] > DCR_HIGH and b[1] > DCR_HIGH for a, b in zip(dcr, dcr[1:]))
+
+    # schedule fill, next 10 working days; history kept so "high" is judged against WKT's own busy periods
+    fill = wr.utilisation(sm8["jobactivity"], wr.working_days(today + timedelta(days=1), n=10), techs)["pct"] / 100 \
+        if techs else None
+    hist = {}
+    if os.path.exists(FILL_HISTORY):
+        with open(FILL_HISTORY) as f:
+            hist = json.load(f)
+    if fill is not None:
+        hist[today.isoformat()] = fill
+        with open(FILL_HISTORY, "w") as f:
+            json.dump(hist, f)
+    vals = sorted(hist.values())
+    fill_line = None
+    if len(vals) >= 20:
+        fill_line = vals[int(len(vals) * 0.8)]          # 80th percentile of past readings
+    recent_fill = [v for k, v in hist.items() if date.fromisoformat(k) >= today - timedelta(days=14)]
+    fill_high = bool(fill_line and recent_fill and sorted(recent_fill)[len(recent_fill) // 2] >= fill_line)
+
+    # booking window: last 2 complete Sat-Fri weeks both over the limit
+    ws = wr.week_start(today)
+    wk = []
+    for i in (1, 2):
+        a, b = ws - timedelta(days=7 * i), ws - timedelta(days=7 * i - 6)
+        w = sorted(x for d, x in windows if a <= d <= b)
+        wk.append(w[len(w) // 2] if w else None)
+    window_high = all(x is not None and x > BOOKING_WINDOW_HIGH for x in wk)
+    live_high = fill_high or window_high
+
+    signal = "HIRE" if demand_high and live_high else ("WATCH" if demand_high or live_high else "HOLD")
+    why = {"HIRE": "forecast demand and current bookings are both above capacity",
+           "WATCH": "forecast demand is above capacity, current bookings aren't yet" if demand_high
+           else "current bookings are stretched, forecast demand isn't above capacity",
+           "HOLD": "forecast demand and current bookings are within capacity"}[signal]
+    dcr_txt = " | ".join(f"{m:%b} {v:.2f}" if v else f"{m:%b} n/a" for m, v in dcr)
+    fill_txt = f"{fill:.0%}" if fill is not None else "n/a"
+    fill_txt += f" (high at {fill_line:.0%}+)" if fill_line else f" (high level set after {20 - len(vals)} more days)"
+    wk_txt = " | ".join("n/a" if x is None else f"{x:.0f}" for x in wk)
+    print(f"  Tech hiring signal: {signal} (DCR {dcr_txt}; fill {fill_txt}; window {wk_txt})")
+    return [
+        f"TECH HIRING SIGNAL: {signal} - {why}.",
+        f"DCR_90 (forecast revenue / tech capacity; {DCR_HIGH}+ two months running = demand above capacity): {dcr_txt}. "
+        f"Forecast = same month last year x {growth:.2f} growth. Capacity = {equiv:g} techs x working days x "
+        f"${per_day:,.0f}/tech-day (actual last 90 days ex GST, min ${MIN_REV_PER_TECH_DAY:,}; trainees count "
+        f"{TRAINEE_FACTOR})." if growth else f"DCR_90: not enough Xero history for a growth factor.",
+        f"Schedule fill next 2 weeks: {fill_txt}. Booking window (median business days booking to job), last 2 "
+        f"weeks, latest first: {wk_txt} (over {BOOKING_WINDOW_HIGH} = stretched).",
+    ]
+
+
 # ── Output ────────────────────────────────────────────────────────────────────
 def fmt_cell(v, f):
     if v is None or v == "":
@@ -975,11 +1133,15 @@ def main():
 
     print("Working out tech metrics...")
     tech = TechStats(sm8, wr.load_inputs().get("techs") or wr.DEFAULT_TECHS, today)
-    blks = blocks(eps, spend, gm_by_month, ret_by_month, tech, invoices, net, today)
+    bookings = booking_log(gc, today)
+    windows = booking_windows(bookings, qld_holidays(range(today.year - 1, today.year + 2)))
+    blks = blocks(eps, spend, gm_by_month, ret_by_month, tech, invoices, net, today, windows)
+    print("Working out tech hiring signal...")
+    signal_lines = hiring_signal(sm8, daily_cost, income_by_month, windows, today)
     gp_blks = None
     if daily_cost is not None:
         print("Working out GP to Total Cost...")
-        gp_blks = gp_blocks(sm8, daily_cost, first_pay, min(paid_to, today), booking_log(gc, today), gm_by_month,
+        gp_blks = gp_blocks(sm8, daily_cost, first_pay, min(paid_to, today), bookings, gm_by_month,
                             trailing_nonlabour(nl_by_month, income_by_month), today)
 
     note = f"Updated {datetime.now(BNE):%d %b %Y %H:%M}. Rewritten every run: don't type in this tab."
@@ -987,6 +1149,7 @@ def main():
         note += "  WARNINGS: " + " | ".join(w.split("\n")[0] for w in WARNINGS)
 
     if args.test:
+        print("\n" + "\n".join(signal_lines))
         for heading, rows in blks[:2]:
             print(f"\n{heading}\n  " + " | ".join(HEADER))
             for r in rows[:9]:
@@ -997,7 +1160,7 @@ def main():
                 print("  " + " | ".join(str(fmt_cell(v, f)) for v, f in zip(r, GP_FMT)))
         return
     sh = gc.open_by_key(SHEET_ID)
-    write_tab(sh, blks, note)
+    write_tab(sh, blks, [note] + signal_lines)
     if gp_blks is not None:
         stamp = f"Updated {datetime.now(BNE):%d %b %Y %H:%M}."
         gp_warn = [w.split("\n")[0] for w in WARNINGS if "GP to Total Cost" in w or "payroll" in w.lower()]

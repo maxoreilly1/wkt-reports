@@ -116,7 +116,6 @@ TECH_GROUPS  = ["Tech: termite + general pest", "Tech: general pest", "Tech: unq
 PHONE_GROUPS = ["Phone: inbound closer", "Phone: senior outbound", "Phone: junior outbound"]
 OWNER_TECHS        = ["Max Horvath"]             # owners who do jobs: count in tech capacity
 TRAINEE_FACTOR     = 0.7                         # a trainee halves job times, but drive time doesn't halve
-MIN_REV_PER_TECH_DAY = 1500                      # ex GST floor for capacity revenue per tech-day
 DCR_HIGH           = 1.1                         # two consecutive forecast months above this = demand signal
 BOOKING_WINDOW_HIGH = 7                          # business days from booking to job date
 FILL_HISTORY       = os.path.join(HERE, "fill_history.json")
@@ -973,7 +972,7 @@ def hiring_signal(sm8, daily_cost, income_by_month, windows, today):
         techs = {u: n for u, n in techs.items() if u in recent}
         equiv = len(techs)
 
-    # revenue per tech-day: actual, last 90 days, ex GST, floored
+    # revenue per tech-day: actual, last 90 days, ex GST
     since = today - timedelta(days=90)
     worked, rev = set(), 0.0
     for a in sm8["jobactivity"]:
@@ -987,8 +986,7 @@ def hiring_signal(sm8, daily_cost, income_by_month, windows, today):
                 (j.get("status") or "").lower() == "completed":
             rev += float(j.get("total_invoice_amount") or 0) / GST
             worked.add((u, cd))
-    actual = rev / len(worked) if worked else 0.0
-    per_day = max(actual, MIN_REV_PER_TECH_DAY)
+    per_day = rev / len(worked) if worked else 0.0
 
     # DCR_90 for the next 3 months
     keys = sorted(income_by_month)
@@ -1051,7 +1049,7 @@ def hiring_signal(sm8, daily_cost, income_by_month, windows, today):
         f"TECH HIRING SIGNAL: {signal} - {why}.",
         f"DCR_90 (forecast revenue / tech capacity; {DCR_HIGH}+ two months running = demand above capacity): {dcr_txt}. "
         f"Forecast = same month last year x {growth:.2f} growth. Capacity = {equiv:g} techs x working days x "
-        f"${per_day:,.0f}/tech-day (actual last 90 days ex GST, min ${MIN_REV_PER_TECH_DAY:,}; trainees count "
+        f"${per_day:,.0f}/tech-day (actual last 90 days ex GST; trainees count "
         f"{TRAINEE_FACTOR})." if growth else f"DCR_90: not enough Xero history for a growth factor.",
         f"Schedule fill next 2 weeks: {fill_txt}. Booking window (median business days booking to job), last 2 "
         f"weeks, latest first: {wk_txt} (over {BOOKING_WINDOW_HIGH} = stretched).",

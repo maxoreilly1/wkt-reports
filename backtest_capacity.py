@@ -124,7 +124,7 @@ def main():
         a = wr.add_months(mstart(m), -12)
         return {cu for cu, ds in done.items() if any(a <= d <= mend(a) for d in ds)}
 
-    def forecast(M, T):
+    def forecast(M, T, actual_spend=False):
         out = {}
         # A
         rates, n_due = [], 0
@@ -140,6 +140,7 @@ def main():
         ret_custs = {jobs[ju].get("company_uuid") for ju in ret_jobs}
         h_ret = sum(sum(hours[ju].values()) for ju in ret_jobs) / max(1, len(ret_custs))
         out["A"] = len(due(M)) * rho * h_ret
+        out["A_in"] = (len(due(M)), rho, h_ret)
         # B
         b = 0.0
         for ch in ue.CHANNELS:
@@ -151,6 +152,9 @@ def main():
                 break
             pace = sum(sp.get(d, 0) for d in pace_days) / 28
             m_spend = pace * ((mend(M) - mstart(M)).days + 1)
+            if actual_spend:
+                m_spend = sum(v for d, v in sp.items() if mstart(M) <= d <= mend(M))
+            out[f"spend_{ch}"] = m_spend
             w0 = T - timedelta(days=56)
             n_leads = sum(1 for e in eps if e["channel"] == ch and w0 <= e["start"] < T)
             adj_spend = sum(sp.get(w0 + timedelta(days=i), 0) * season(ch, w0 + timedelta(days=i)) for i in range(56))
@@ -202,6 +206,23 @@ def main():
     for h in (1, 2, 3):
         if errs[h]:
             print(f"  {h} month(s) ahead: {sum(errs[h]) / len(errs[h]):.0%}  ({len(errs[h])} months)")
+
+    print("\nDETAIL (1 month ahead): what the forecast assumed vs what happened")
+    print(f"{'Month':9}{'Due':>6}{'Ret rate':>9}{'h/ret cust':>11}{'Act ret custs':>14}"
+          f"{'FB spend fc/act':>18}{'G spend fc/act':>17}{'B fc (act spend)':>18}{'B act':>7}")
+    for M in targets:
+        T = wr.add_months(M, -1)
+        f = forecast(M, T)
+        if f.get("B") is None:
+            continue
+        g = forecast(M, T, actual_spend=True)
+        n, rho, h_ret = f["A_in"]
+        act_ret = {jobs[ju].get("company_uuid") for ju, by in hours.items() if cls[ju] == "A"
+                   and any(mstart(M) <= d <= mend(M) for d in by)}
+        act_sp = {ch: sum(v for d, v in spend[ch].items() if mstart(M) <= d <= mend(M)) for ch in ue.CHANNELS}
+        print(f"{M:%b %Y}{n:>6}{rho:>9.0%}{h_ret:>11.1f}{len(act_ret):>14}"
+              f"{f['spend_Facebook']:>9.0f}/{act_sp['Facebook']:<8.0f}{f['spend_Google']:>8.0f}/{act_sp['Google']:<8.0f}"
+              f"{g['B']:>18.0f}{actual(M, mend(M), 'B'):>7.0f}")
 
 
 if __name__ == "__main__":

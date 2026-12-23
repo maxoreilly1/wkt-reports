@@ -124,6 +124,9 @@ CURVES_TAB         = "Spend Curves"
 CAP_HEADER = ["Period", "Capacity h", "Booked / forecast h", "Fill %", "Techs needed", "Techs now", "Gap",
               "Hire by", "Planned Facebook spend", "Planned Google spend", "Spend used (FB / Google)"]
 CAP_FMT = [None, "n", "n", "%", "1", "1", "1", None, "$", "$", None]
+REC_HEADER = ["Channel", "Max CPL (type)", "Recommended spend / month", "Leads at that spend", "Average CPL",
+              "Cost of the last lead", "Note"]
+DEFAULT_MAX_CPL = {"Facebook": 35.0, "Google": None}   # used only until a value is typed into the sheet
 
 NOTES = {
     # Unit Economics columns
@@ -176,6 +179,20 @@ NOTES = {
     "Planned Google spend": "Type your planned Google spend for that month (ex GST). Kept between runs. "
                             "Blank = current 28-day pace.",
     "Spend used (FB / Google)": "Spend the forecast used for that month.",
+    # Recommended spend block (information only)
+    "Max CPL (type)": "Type the highest AVERAGE cost per lead you'll accept for this channel (ex GST). Kept "
+                      "between runs. Blank = no recommendation.",
+    "Recommended spend / month": "Monthly spend at which average CPL reaches your Max CPL, read off the spend "
+                                 "curve (Spend Curves tab). Never above the highest month actually run. "
+                                 "INFORMATION ONLY: not used in the hiring forecast (that uses Planned spend "
+                                 "or the current pace). The curve is fitted on few, noisy months (Google is "
+                                 "unreliable), so treat it as a starting point: change spend for 3-4 weeks and "
+                                 "check the actual CPL and GP:CAC below before committing.",
+    "Leads at that spend": "Leads per month the curve predicts at the recommended spend. Real months have "
+                           "missed the curve by 30%+.",
+    "Average CPL": "Recommended spend / Leads at that spend.",
+    "Cost of the last lead": "What the extra leads at the top of that spend cost (marginal CPL = average CPL / "
+                             "b). Higher than the average because each extra dollar brings fewer leads.",
     # GP to Total Cost
     "Gross profit": "Techs: revenue ex GST - non-labour costs. Phone team: booked revenue x Xero gross margin.",
     "Total cost": "Wages (incl. commission) + super + workers' comp 2.563% + payroll tax (0).",
@@ -1072,6 +1089,58 @@ def read_planned(sh):
     return out
 
 
+def read_max_cpl(sh):
+    """Max CPL typed into the recommended spend block: {channel: $ or None}."""
+    out = dict(DEFAULT_MAX_CPL)
+    if sh is None:
+        return out
+    try:
+        rows = sh.worksheet(TAB).get_values("A1:G25")
+    except Exception:                                                            # noqa: BLE001
+        return out
+    on = False
+    for r in rows:
+        r = r + [""] * (2 - len(r))
+        if r[0] == REC_HEADER[0] and r[1] == REC_HEADER[1]:
+            on = True
+            continue
+        if on:
+            if r[0] not in CHANNELS:
+                break
+            try:
+                out[r[0]] = float(r[1].replace("$", "").replace(",", "")) if r[1].strip() else None
+            except ValueError:
+                pass
+    return out
+
+
+def recommended_spend(model, max_cpl, today):
+    """Rows for the recommended spend block (information only, not used in the hiring forecast)."""
+    import capacity_forecast as cf
+    rows = []
+    for ch in CHANNELS:
+        cap = max_cpl.get(ch)
+        curve = model.spend_curve(ch, cf.mstart(today))
+        top = max((sp for _, sp, _ in model.monthly_points(ch, cf.mstart(today))), default=0)
+        if cap is None:
+            rows.append([ch, "", "", "", "", "", "Type a Max CPL to get a recommendation."])
+            continue
+        if not curve:
+            rows.append([ch, fmt_cell(cap, "$"), "", "", "", "", "Not enough months to fit a curve."])
+            continue
+        a, b = curve
+        spend = top if b >= 1 else (cap * a) ** (1 / (1 - b))
+        note = ""
+        if spend > top:
+            spend, note = top, "Capped at the highest month run (curve untested above it)."
+        leads = a * spend ** b if spend > 0 else 0
+        avg = spend / leads if leads else None
+        rows.append([ch] + [fmt_cell(v, f) for v, f in
+                            ((cap, "$"), (spend, "$"), (leads, "n"), (avg, "$"), (avg / b if avg else None, "$"))]
+                    + [note])
+    return rows
+
+
 def capacity_block(model, sm8, daily_cost, avail, planned, today):
     """Returns (signal line, rows) for the top of the Unit Economics tab."""
     import capacity_forecast as cf
@@ -1269,6 +1338,7 @@ def main():
     avail = cf.availability(wr.sm8_session())
     sh = None if args.test else gc.open_by_key(SHEET_ID)
     planned = read_planned(sh) if sh else {}
+    rec_rows = recommended_spend(model, read_max_cpl(sh), today)
     signal, cap_rows = capacity_block(model, sm8, daily_cost, avail, planned, today)
     gp_blks = None
     if daily_cost is not None:
@@ -1285,6 +1355,9 @@ def main():
         print("  " + " | ".join(CAP_HEADER))
         for r in cap_rows:
             print("  " + " | ".join(str(x) for x in r))
+        print("\n  " + " | ".join(REC_HEADER))
+        for r in rec_rows:
+            print("  " + " | ".join(str(x) for x in r))
         for heading, rows in blks[:2]:
             print(f"\n{heading}\n  " + " | ".join(HEADER))
             for r in rows[:9]:
@@ -1294,7 +1367,8 @@ def main():
             for r in rows[:16]:
                 print("  " + " | ".join(str(fmt_cell(v, f)) for v, f in zip(r, GP_FMT)))
         return
-    write_tab(sh, blks, [note, signal, CAP_HEADER] + cap_rows, extra_headers=[CAP_HEADER])
+    write_tab(sh, blks, [note, signal, CAP_HEADER] + cap_rows + [[], REC_HEADER] + rec_rows,
+              extra_headers=[CAP_HEADER, REC_HEADER])
     write_curves(sh, model, today)
     if gp_blks is not None:
         stamp = f"Updated {datetime.now(BNE):%d %b %Y %H:%M}."

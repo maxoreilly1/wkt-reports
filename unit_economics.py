@@ -57,6 +57,7 @@ import sys
 import json
 import time
 import argparse
+import math
 from collections import defaultdict
 from datetime import date, datetime, timedelta, timezone
 
@@ -114,11 +115,71 @@ STAFF = [
 ]
 TECH_GROUPS  = ["Tech: termite + general pest", "Tech: general pest", "Tech: unqualified"]
 PHONE_GROUPS = ["Phone: inbound closer", "Phone: senior outbound", "Phone: junior outbound"]
-OWNER_TECHS        = ["Max Horvath"]             # owners who do jobs: count in tech capacity
+OWNER_TECHS        = ["Max Horvath"]             # owner who does jobs: his jobs count as demand, he is NOT capacity
 TRAINEE_FACTOR     = 0.7                         # a trainee halves job times, but drive time doesn't halve
-DCR_HIGH           = 1.1                         # two consecutive forecast months above this = demand signal
-BOOKING_WINDOW_HIGH = 7                          # business days from booking to job date
-FILL_HISTORY       = os.path.join(HERE, "fill_history.json")
+FULL_FILL          = 0.90                        # fill at or above this = full
+HIRE_LEAD_DAYS     = 28                          # time to get a tech hired and started
+CURVES_TAB         = "Spend Curves"
+CAP_HEADER = ["Period", "Capacity h", "Booked / forecast h", "Fill %", "Techs needed", "Techs now", "Gap",
+              "Hire by", "Planned Facebook spend", "Planned Google spend", "Spend used (FB / Google)"]
+CAP_FMT = [None, "n", "n", "%", "1", "1", "1", None, "$", "$", None]
+
+NOTES = {
+    # Unit Economics columns
+    "Spend": "Ad spend in the period, ex GST (Meta Ads API; Google Ads script sheet).",
+    "Leads": "Lead emails in admin@ (Facebook / Google). Repeat enquiries within 30 days count once.",
+    "CPL": "Spend / Leads.",
+    "Booked": "Leads with a job on the calendar (or completed) within 30 days of the lead.",
+    "Throughput": "Booked / Leads.",
+    "Reached": "Leads with a connected call of 45s+ (RingCentral) or an SMS/email reply (ServiceM8), from 1 day "
+               "before to 30 days after the lead.",
+    "Reached %": "Reached / Leads.",
+    "Booked (reached)": "Reached leads that booked.",
+    "Conversion": "Booked (reached) / Reached.",
+    "CAC": "CPL / Throughput = ad cost per booked customer.",
+    "ASP (<30 days)": "Average sales ex GST within 30 days of the lead, per booked lead with a sale.",
+    "ASP (per year)": "Average sales ex GST in the 12 months from the customer's first job.",
+    "GM": "Xero gross profit / income for that month. Current month uses the last full month.",
+    "GP": "ASP (<30 days) x GM.",
+    "GP:CAC": "GP / CAC.",
+    "Lifetime retention": "Share of customers due that month (serviced 12 months earlier) who have ever "
+                          "rebooked. Recalculated every run, so recent months rise.",
+    "LTGP": "ASP (per year) x GM / (1 - Lifetime retention).",
+    "LTGP:CAC": "LTGP / CAC.",
+    "GP / lead (<30 days)": "(Sales within 30 days of the leads x GM - Spend) / Leads.",
+    "LTGP / lead (per year)": "(Sum of yearly sales / (1 - Lifetime retention) x GM - Spend) / Leads.",
+    "Revenue ex GST": "Xero sales invoices dated in the period, ex GST.",
+    "Net profit": "Xero Profit & Loss net profit for the period (weekly and monthly).",
+    "Tech utilisation": "Booked hours (job time + gaps of 1h or less) / (8h x working days), techs who worked "
+                        "that week.",
+    f"% tech-days > ${DAY_REVENUE_TARGET:,}": f"Share of tech-days where that tech's completed jobs total over "
+                                             f"${DAY_REVENUE_TARGET:,} ex GST.",
+    "Unrecovered debt %": "Amount still owing / invoice total, Xero invoices dated in the period. Falls as "
+                          "debt is paid.",
+    "Booking window (days)": "Median business days from booking to job date (Sales Dashboard booking log).",
+    # Capacity block
+    "Capacity h": "Techs on the team (Max Horvath excluded, trainees x 0.7) x 8h x working days (Mon-Fri "
+                  "minus public holidays) minus their leave entered in ServiceM8.",
+    "Booked / forecast h": "Next 2 weeks: hours already booked (job time + gaps of 1h or less for driving). "
+                           "Months: forecast = (A returning customers: avg of last 3 months + B new from ads: "
+                           "leads from the spend curve x throughput x hours per booked lead + C follow-ups: "
+                           "avg of last 3 months + D other: avg of last 3 months) x drive factor. Includes Max "
+                           "Horvath's jobs as work the team must cover.",
+    "Fill %": f"Booked / forecast h / Capacity h. {FULL_FILL:.0%}+ = full.",
+    "Techs needed": "Booked / forecast h / capacity per tech in that period.",
+    "Techs now": "Techs on the team now (paid in the last 2 weeks), trainees count 0.7, Max Horvath excluded.",
+    "Gap": "Techs needed - Techs now. Positive = short.",
+    "Hire by": f"{HIRE_LEAD_DAYS} days before the period starts, shown when Fill % is {FULL_FILL:.0%}+.",
+    "Planned Facebook spend": "Type your planned Facebook spend for that month (ex GST). Kept between runs. "
+                              "Blank = current 28-day pace.",
+    "Planned Google spend": "Type your planned Google spend for that month (ex GST). Kept between runs. "
+                            "Blank = current 28-day pace.",
+    "Spend used (FB / Google)": "Spend the forecast used for that month.",
+    # GP to Total Cost
+    "Gross profit": "Techs: revenue ex GST - non-labour costs. Phone team: booked revenue x Xero gross margin.",
+    "Total cost": "Wages (incl. commission) + super + workers' comp 2.563% + payroll tax (0).",
+    "GP to Total Cost": "Gross profit / Total cost.",
+}
 GP_TAB = "GP to Total Cost"
 GP_HEADER = ["Period", "Group", "Employee", "Paid to", "Revenue ex GST", "Gross profit", "Total cost",
              "GP to Total Cost"]
@@ -941,121 +1002,6 @@ def booking_windows(bookings, hols):
     return [(d, business_days(d, job, hols)) for d, _, _, job in bookings if job]
 
 
-def hiring_signal(sm8, daily_cost, income_by_month, windows, today):
-    """Returns the 3 summary lines for the top of the Unit Economics tab."""
-    hols = qld_holidays(range(today.year - 1, today.year + 2))
-    # current techs: STAFF techs paid in the last 2 weeks (+ owners who do jobs)
-    staff_uuid = {}
-    for st in sm8["staff"]:
-        staff_uuid.setdefault(norm_name(wr.staff_name(st)), st.get("uuid"))
-    latest_pay = max((d for v in (daily_cost or {}).values() for d in v), default=None)
-    techs, equiv = {}, 0.0
-    for group, shown, xero_names, sm8_names in STAFF:
-        if not group.startswith("Tech"):
-            continue
-        paid = [d for n in xero_names for d in (daily_cost or {}).get(norm_name(n), {})]
-        if not paid or (latest_pay and max(paid) < latest_pay - timedelta(days=14)):
-            continue                                    # not paid recently = not on the team now
-        equiv += TRAINEE_FACTOR if group == "Tech: unqualified" else 1.0
-        for n in sm8_names:
-            if norm_name(n) in staff_uuid:
-                techs[staff_uuid[norm_name(n)]] = shown
-                break
-    for n in OWNER_TECHS:
-        if norm_name(n) in staff_uuid:
-            techs[staff_uuid[norm_name(n)]] = n
-            equiv += 1.0
-    if daily_cost is None:
-        warn("Payroll not available - tech count for the hiring signal taken from ServiceM8 activity only")
-        recent = {a.get("staff_uuid") for a in sm8["jobactivity"] if wr.is_active(a)
-                  and (wr.parse_dt(a.get("start_date")) or datetime.min).date() >= today - timedelta(days=14)}
-        techs = {u: n for u, n in techs.items() if u in recent}
-        equiv = len(techs)
-
-    # revenue per tech-day: actual, last 90 days, ex GST
-    since = today - timedelta(days=90)
-    worked, rev = set(), 0.0
-    for a in sm8["jobactivity"]:
-        s = wr.parse_dt(a.get("start_date"))
-        if wr.is_active(a) and a.get("staff_uuid") in techs and s and since <= s.date() < today:
-            worked.add((a["staff_uuid"], s.date()))
-    for j in sm8["job"]:
-        u = j.get("completion_actioned_by_uuid")
-        cd = wr.parse_date(j.get("completion_date"))
-        if u in techs and cd and since <= cd < today and wr.is_active(j) and \
-                (j.get("status") or "").lower() == "completed":
-            rev += float(j.get("total_invoice_amount") or 0) / GST
-            worked.add((u, cd))
-    per_day = rev / len(worked) if worked else 0.0
-
-    # DCR_90 for the next 3 months
-    keys = sorted(income_by_month)
-    growth = None
-    if len(keys) >= 24:
-        last12 = sum(income_by_month[k] for k in keys[-12:])
-        prev12 = sum(income_by_month[k] for k in keys[-24:-12])
-        growth = last12 / prev12 if prev12 else None
-    dcr = []
-    m = wr.add_months(today.replace(day=1), 1)
-    for _ in range(3):
-        ly = income_by_month.get((m.year - 1, m.month))
-        end = wr.add_months(m, 1) - timedelta(days=1)
-        wd = sum(1 for d in (m + timedelta(days=i) for i in range((end - m).days + 1))
-                 if d.weekday() < 5 and d not in hols)
-        cap = equiv * wd * per_day
-        dcr.append((m, ly * growth / cap if ly and growth and cap else None))
-        m = wr.add_months(m, 1)
-    demand_high = any(a[1] and b[1] and a[1] > DCR_HIGH and b[1] > DCR_HIGH for a, b in zip(dcr, dcr[1:]))
-
-    # schedule fill, next 10 working days; history kept so "high" is judged against WKT's own busy periods
-    fill = wr.utilisation(sm8["jobactivity"], wr.working_days(today + timedelta(days=1), n=10), techs)["pct"] / 100 \
-        if techs else None
-    hist = {}
-    if os.path.exists(FILL_HISTORY):
-        with open(FILL_HISTORY) as f:
-            hist = json.load(f)
-    if fill is not None:
-        hist[today.isoformat()] = fill
-        with open(FILL_HISTORY, "w") as f:
-            json.dump(hist, f)
-    vals = sorted(hist.values())
-    fill_line = None
-    if len(vals) >= 20:
-        fill_line = vals[int(len(vals) * 0.8)]          # 80th percentile of past readings
-    recent_fill = [v for k, v in hist.items() if date.fromisoformat(k) >= today - timedelta(days=14)]
-    fill_high = bool(fill_line and recent_fill and sorted(recent_fill)[len(recent_fill) // 2] >= fill_line)
-
-    # booking window: last 2 complete Sat-Fri weeks both over the limit
-    ws = wr.week_start(today)
-    wk = []
-    for i in (1, 2):
-        a, b = ws - timedelta(days=7 * i), ws - timedelta(days=7 * i - 6)
-        w = sorted(x for d, x in windows if a <= d <= b)
-        wk.append(w[len(w) // 2] if w else None)
-    window_high = all(x is not None and x > BOOKING_WINDOW_HIGH for x in wk)
-    live_high = fill_high or window_high
-
-    signal = "HIRE" if demand_high and live_high else ("WATCH" if demand_high or live_high else "HOLD")
-    why = {"HIRE": "forecast demand and current bookings are both above capacity",
-           "WATCH": "forecast demand is above capacity, current bookings aren't yet" if demand_high
-           else "current bookings are stretched, forecast demand isn't above capacity",
-           "HOLD": "forecast demand and current bookings are within capacity"}[signal]
-    dcr_txt = " | ".join(f"{m:%b} {v:.2f}" if v else f"{m:%b} n/a" for m, v in dcr)
-    fill_txt = f"{fill:.0%}" if fill is not None else "n/a"
-    fill_txt += f" (high at {fill_line:.0%}+)" if fill_line else f" (high level set after {20 - len(vals)} more days)"
-    wk_txt = " | ".join("n/a" if x is None else f"{x:.0f}" for x in wk)
-    print(f"  Tech hiring signal: {signal} (DCR {dcr_txt}; fill {fill_txt}; window {wk_txt})")
-    return [
-        f"TECH HIRING SIGNAL: {signal} - {why}.",
-        f"DCR_90 (forecast revenue / tech capacity; {DCR_HIGH}+ two months running = demand above capacity): {dcr_txt}. "
-        f"Forecast = same month last year x {growth:.2f} growth. Capacity = {equiv:g} techs x working days x "
-        f"${per_day:,.0f}/tech-day (actual last 90 days ex GST; trainees count "
-        f"{TRAINEE_FACTOR})." if growth else f"DCR_90: not enough Xero history for a growth factor.",
-        f"Schedule fill next 2 weeks: {fill_txt}. Booking window (median business days booking to job), last 2 "
-        f"weeks, latest first: {wk_txt} (over {BOOKING_WINDOW_HIGH} = stretched).",
-    ]
-
-
 # ── Output ────────────────────────────────────────────────────────────────────
 def fmt_cell(v, f):
     if v is None or v == "":
@@ -1066,20 +1012,196 @@ def fmt_cell(v, f):
     return {"$": money, "%": f"{v:.0%}", "2": f"{v:.2f}", "1": f"{v:.1f}"}.get(f, f"{v:,.0f}")
 
 
-def write_tab(sh, blks, note, tab=TAB, header=HEADER, fmt=FMT):
-    """note: a line of text, or a list of lines (one per row)."""
+def write_tab(sh, blks, note, tab=TAB, header=HEADER, fmt=FMT, extra_headers=()):
+    """note: a line of text, or a list of rows (a row is a string or a list of cells).
+    Header cells listed in NOTES get a hover note explaining the calculation."""
     import gspread
     try:
         ws = sh.worksheet(tab)
     except gspread.WorksheetNotFound:
         ws = sh.add_worksheet(title=tab, rows=100, cols=len(header))
-    values = [[n] for n in ([note] if isinstance(note, str) else note)]
+    values = [list(n) if isinstance(n, (list, tuple)) else [n] for n in ([note] if isinstance(note, str) else note)]
     for heading, rows in blks:
         values += [[], [heading], header] + [[fmt_cell(v, f) for v, f in zip(r, fmt)] for r in rows]
+    width = max(len(header), max(len(v) for v in values))
     ws.clear()
-    ws.resize(rows=len(values) + 5, cols=len(header))
+    ws.resize(rows=len(values) + 5, cols=width)
     ws.update(values=values, range_name="A1", value_input_option="USER_ENTERED")
+    headers = [list(header)] + [list(h) for h in extra_headers]
+    reqs = [{"updateCells": {"range": {"sheetId": ws.id}, "fields": "note"}}]       # clear old notes
+    for ri, row in enumerate(values):
+        if row in headers:
+            for ci, cell in enumerate(row):
+                if cell in NOTES:
+                    reqs.append({"updateCells": {
+                        "range": {"sheetId": ws.id, "startRowIndex": ri, "endRowIndex": ri + 1,
+                                  "startColumnIndex": ci, "endColumnIndex": ci + 1},
+                        "rows": [{"values": [{"note": NOTES[cell]}]}], "fields": "note"}})
+    sh.batch_update({"requests": reqs})
     print(f"Wrote tab '{tab}' ({len(values)} rows)")
+
+
+def read_planned(sh):
+    """Planned spend typed into the capacity block: {month label: {channel: $}}."""
+    try:
+        rows = sh.worksheet(TAB).get_values("A1:K15")
+    except Exception:                                                            # noqa: BLE001
+        return {}
+    out, on = {}, False
+    for r in rows:
+        r = r + [""] * (11 - len(r))
+        if r[0] == "Period" and r[8] == "Planned Facebook spend":
+            on = True
+            continue
+        if on:
+            if not r[0]:
+                break
+            vals = {}
+            for ch, i in (("Facebook", 8), ("Google", 9)):
+                try:
+                    vals[ch] = float(r[i].replace("$", "").replace(",", "")) if r[i].strip() else None
+                except ValueError:
+                    vals[ch] = None
+            out[r[0]] = {k: v for k, v in vals.items() if v is not None}
+    return out
+
+
+def capacity_block(model, sm8, daily_cost, avail, planned, today):
+    """Returns (signal line, rows) for the top of the Unit Economics tab."""
+    import capacity_forecast as cf
+    hols = cf.holidays_from(avail, range(today.year - 1, today.year + 2))
+    techs = cf.current_techs(sm8, daily_cost, today)
+    fte = sum(techs.values())
+    leave = cf.leave_hours(avail, sm8, set(techs))
+    drive = model.drive_factor(today, set(techs))
+    rows, high = [], []
+
+    # next 2 weeks: hours already booked
+    days, d = [], today
+    while len(days) < 10:
+        d += timedelta(days=1)
+        if d.weekday() < 5 and d not in hols:
+            days.append(d)
+    acts = [a for a in sm8["jobactivity"] if not cf.is_leave_job(model.jobs.get(a.get("job_uuid"), {}))
+            and a.get("staff_uuid") in techs]
+    booked = wr.utilisation(acts, days, {u: u for u in techs})["booked"]
+    cap = cf.capacity(techs, days, hols, leave)
+    rows.append(_cap_row(f"Next 2 weeks (booked, to {days[-1]:%d %b})", cap, booked, fte, days[0], today, high,
+                         None, None, ""))
+
+    # next 3 calendar months: forecast
+    M = wr.add_months(cf.mstart(today), 1)
+    for _ in range(3):
+        label = f"{M:%b %Y}"
+        pl = planned.get(label, {})
+        f = model.forecast(M, today, planned=pl)
+        hours = f["total"] * drive if f.get("B") is not None else None
+        cap = cf.capacity(techs, cf.working_days(M, cf.mend(M), hols), hols, leave)
+        used = (f"${f.get('spend_Facebook', 0):,.0f} / ${f.get('spend_Google', 0):,.0f}"
+                if f.get("B") is not None else (f["note"] or ""))
+        rows.append(_cap_row(label, cap, hours, fte, M, today, high, pl.get("Facebook"), pl.get("Google"), used))
+        M = wr.add_months(M, 1)
+
+    if len(high) >= 2:
+        n = math.ceil(max(g for _, g, _ in high))
+        when = min(h for _, _, h in high)
+        signal = (f"TECH HIRING: HIRE about {n} tech{'s' if n > 1 else ''}. Fill is {FULL_FILL:.0%}+ in "
+                  f"{len(high)} periods; start hiring {'now' if when <= today else 'by ' + f'{when:%d %b %Y}'}.")
+    elif high:
+        signal = f"TECH HIRING: WATCH. Fill is {FULL_FILL:.0%}+ in {high[0][0]} only."
+    else:
+        signal = f"TECH HIRING: HOLD. Fill is under {FULL_FILL:.0%} for the next 2 weeks and next 3 months."
+    print(f"  {signal}")
+    return signal, rows
+
+
+def _cap_row(label, cap, hours, fte, start, today, high, pl_fb, pl_g, used):
+    fill = hours / cap if hours is not None and cap else None
+    per_tech = cap / fte if fte else 0
+    needed = hours / per_tech if hours is not None and per_tech else None
+    gap = needed - fte if needed is not None else None
+    hire_by = ""
+    if fill is not None and fill >= FULL_FILL:
+        when = start - timedelta(days=HIRE_LEAD_DAYS)
+        high.append((label, max(gap or 0, 0.5), when))
+        hire_by = "now" if when <= today else f"{when:%d %b %Y}"
+    return [fmt_cell(v, f) for v, f in zip(
+        [label, cap, hours, fill, needed, fte, gap, hire_by, pl_fb, pl_g, used], CAP_FMT)]
+
+
+def write_curves(sh, model, today):
+    """Spend Curves tab: monthly spend vs leads per channel with the fitted curve, plus a chart each."""
+    import gspread
+    import capacity_forecast as cf
+    try:
+        ws = sh.worksheet(CURVES_TAB)
+    except gspread.WorksheetNotFound:
+        ws = sh.add_worksheet(title=CURVES_TAB, rows=200, cols=12)
+    before = cf.mstart(today)
+    values = [[f"Updated {datetime.now(BNE):%d %b %Y %H:%M}. Leads per month = a x spend^b, fitted on full "
+               f"months (spend ${cf.CURVE_MIN_SPEND:,}+). b = 1 means no saturation; lower b = each extra "
+               f"dollar brings fewer leads (diminishing returns / ad saturation)."], []]
+    blocks_ = {}
+    cols = {"Facebook": 0, "Google": 4}
+    summary = []
+    for ch in ue_channels():
+        curve = model.spend_curve(ch, before)
+        pts = [(sp, n) for _, sp, n in model.monthly_points(ch, before) if sp >= cf.CURVE_MIN_SPEND and n > 0]
+        rows = [[f"{ch} spend / month", "Actual leads", "Fitted curve"]]
+        rows += [[round(sp), n, ""] for sp, n in pts]
+        if curve:
+            a, b = curve
+            top = max([sp for sp, _ in pts] + [10000]) * 1.3
+            step = top / 30
+            rows += [[round(step * i), "", round(a * (step * i) ** b, 1)] for i in range(1, 31)]
+            pretty = ", ".join(f"${x / 1000:.0f}k = {a * x ** b:.0f}" for x in (5000, 10000, 20000, 30000))
+            summary.append(f"{ch}: b = {b:.2f}. Leads per month at {pretty}.")
+        else:
+            summary.append(f"{ch}: not enough months yet to fit a curve.")
+        blocks_[ch] = rows
+    values.append([" | ".join(summary)])
+    values.append([])
+    start_row = len(values)
+    height = max(len(r) for r in blocks_.values())
+    for i in range(height):
+        row = [""] * 7
+        for ch, c in cols.items():
+            if i < len(blocks_.get(ch, [])):
+                row[c:c + 3] = blocks_[ch][i]
+        values.append(row)
+    ws.clear()
+    ws.resize(rows=len(values) + 40, cols=20)
+    ws.update(values=values, range_name="A1", value_input_option="RAW")
+    meta = sh.fetch_sheet_metadata()
+    reqs = []
+    for sheet in meta.get("sheets", []):
+        if sheet["properties"]["sheetId"] == ws.id:
+            reqs += [{"deleteEmbeddedObject": {"objectId": ch["chartId"]}} for ch in sheet.get("charts", [])]
+    for k, (ch, c) in enumerate(cols.items()):
+        n = len(blocks_.get(ch, []))
+        if n < 3:
+            continue
+        rng = lambda col: {"sheetId": ws.id, "startRowIndex": start_row, "endRowIndex": start_row + n,
+                           "startColumnIndex": col, "endColumnIndex": col + 1}
+        reqs.append({"addChart": {"chart": {
+            "spec": {"title": f"{ch}: monthly spend vs leads",
+                     "basicChart": {"chartType": "SCATTER", "legendPosition": "BOTTOM_LEGEND", "headerCount": 1,
+                                    "axis": [{"position": "BOTTOM_AXIS", "title": "Spend per month ($)"},
+                                             {"position": "LEFT_AXIS", "title": "Leads per month"}],
+                                    "domains": [{"domain": {"sourceRange": {"sources": [rng(c)]}}}],
+                                    "series": [{"series": {"sourceRange": {"sources": [rng(c + 1)]}},
+                                                "targetAxis": "LEFT_AXIS"},
+                                               {"series": {"sourceRange": {"sources": [rng(c + 2)]}},
+                                                "targetAxis": "LEFT_AXIS"}]}},
+            "position": {"overlayPosition": {"anchorCell": {"sheetId": ws.id, "rowIndex": 3 + 22 * k,
+                                                            "columnIndex": 8}}}}}})
+    if reqs:
+        sh.batch_update({"requests": reqs})
+    print(f"Wrote tab '{CURVES_TAB}'")
+
+
+def ue_channels():
+    return CHANNELS
 
 
 # ── Main ──────────────────────────────────────────────────────────────────────
@@ -1107,7 +1229,8 @@ def main():
     since = SPEND_FROM - timedelta(days=REACH_BEFORE_DAYS)
     mark_reached(eps, rc_calls(since), sm8_replies(since), contact_names(sm8))
 
-    spend = {"Facebook": meta_spend(SPEND_FROM, today), "Google": google_spend(gc, SPEND_FROM, today)}
+    spend_from = min(SPEND_FROM, date(2026, 1, 1))                         # spend curve needs history
+    spend = {"Facebook": meta_spend(spend_from, today), "Google": google_spend(gc, spend_from, today)}
 
     xtoken = xero_access_token()
     daily_cost, first_pay, paid_to = payroll_costs(xtoken)
@@ -1134,8 +1257,13 @@ def main():
     bookings = booking_log(gc, today)
     windows = booking_windows(bookings, qld_holidays(range(today.year - 1, today.year + 2)))
     blks = blocks(eps, spend, gm_by_month, ret_by_month, tech, invoices, net, today, windows)
-    print("Working out tech hiring signal...")
-    signal_lines = hiring_signal(sm8, daily_cost, income_by_month, windows, today)
+    print("Working out tech capacity forecast...")
+    import capacity_forecast as cf
+    model = cf.Model(sm8, eps, jobs_by_co, {k: v or {} for k, v in spend.items()})
+    avail = cf.availability(wr.sm8_session())
+    sh = None if args.test else gc.open_by_key(SHEET_ID)
+    planned = read_planned(sh) if sh else {}
+    signal, cap_rows = capacity_block(model, sm8, daily_cost, avail, planned, today)
     gp_blks = None
     if daily_cost is not None:
         print("Working out GP to Total Cost...")
@@ -1147,7 +1275,10 @@ def main():
         note += "  WARNINGS: " + " | ".join(w.split("\n")[0] for w in WARNINGS)
 
     if args.test:
-        print("\n" + "\n".join(signal_lines))
+        print("\n" + signal)
+        print("  " + " | ".join(CAP_HEADER))
+        for r in cap_rows:
+            print("  " + " | ".join(str(x) for x in r))
         for heading, rows in blks[:2]:
             print(f"\n{heading}\n  " + " | ".join(HEADER))
             for r in rows[:9]:
@@ -1157,8 +1288,8 @@ def main():
             for r in rows[:16]:
                 print("  " + " | ".join(str(fmt_cell(v, f)) for v, f in zip(r, GP_FMT)))
         return
-    sh = gc.open_by_key(SHEET_ID)
-    write_tab(sh, blks, [note] + signal_lines)
+    write_tab(sh, blks, [note, signal, CAP_HEADER] + cap_rows, extra_headers=[CAP_HEADER])
+    write_curves(sh, model, today)
     if gp_blks is not None:
         stamp = f"Updated {datetime.now(BNE):%d %b %Y %H:%M}."
         gp_warn = [w.split("\n")[0] for w in WARNINGS if "GP to Total Cost" in w or "payroll" in w.lower()]

@@ -115,7 +115,7 @@ STAFF = [
 ]
 TECH_GROUPS  = ["Tech: termite + general pest", "Tech: general pest", "Tech: unqualified"]
 PHONE_GROUPS = ["Phone: inbound closer", "Phone: senior outbound", "Phone: junior outbound"]
-OWNER_TECHS        = ["Max Horvath"]             # owner who does jobs: his jobs count as demand, he is NOT capacity
+OWNER_TECHS        = ["Max Horvath"]             # owner who does jobs: counted as a full-time tech in capacity
 TRAINEE_FACTOR     = 0.7                         # a trainee halves job times, but drive time doesn't halve
 FULL_FILL          = 0.90                        # fill at or above this = full
 HIRE_LEAD_DAYS     = 28                          # time to get a tech hired and started
@@ -158,16 +158,16 @@ NOTES = {
                           "debt is paid.",
     "Booking window (days)": "Median business days from booking to job date (Sales Dashboard booking log).",
     # Capacity block
-    "Capacity h": "Techs on the team (Max Horvath excluded, trainees x 0.7) x 8h x working days (Mon-Fri "
+    "Capacity h": "Techs on the team (incl. Max Horvath as full-time, trainees x 0.7) x 8h x working days (Mon-Fri "
                   "minus public holidays) minus their leave entered in ServiceM8.",
     "Booked / forecast h": "Next 2 weeks: hours already booked (job time + gaps of 1h or less for driving). "
                            "Months: forecast = (A returning customers: avg of last 3 months + B new from ads: "
                            "leads from the spend curve x throughput x hours per booked lead + C follow-ups: "
-                           "avg of last 3 months + D other: avg of last 3 months) x drive factor. Includes Max "
-                           "Horvath's jobs as work the team must cover.",
+                           "avg of last 3 months + D other: avg of last 3 months) x drive factor. All techs' "
+                           "jobs incl. Max Horvath's.",
     "Fill %": f"Booked / forecast h / Capacity h. {FULL_FILL:.0%}+ = full.",
     "Techs needed": "Booked / forecast h / capacity per tech in that period.",
-    "Techs now": "Techs on the team now (paid in the last 2 weeks), trainees count 0.7, Max Horvath excluded.",
+    "Techs now": "Techs on the team now (paid in the last 2 weeks) + Max Horvath as full-time; trainees count 0.7.",
     "Gap": "Techs needed - Techs now. Positive = short.",
     "Hire by": f"{HIRE_LEAD_DAYS} days before the period starts, shown when Fill % is {FULL_FILL:.0%}+.",
     "Planned Facebook spend": "Type your planned Facebook spend for that month (ex GST). Kept between runs. "

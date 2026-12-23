@@ -13,7 +13,7 @@ leave jobs excluded) = A + B + C + D
 Forecast booked hours = demand x drive factor (booked hours incl. drive gaps / pure job hours, last
 90 days), so it compares like-for-like with capacity.
 
-Capacity = sum over current techs (Max Horvath excluded, trainees x 0.7) of
+Capacity = sum over current techs (Max Horvath counted as a full-time tech, trainees x 0.7) of
            8h x working days (Mon-Fri, minus QLD + ServiceM8 public holidays) minus their leave
            (ServiceM8 staff-annual-leave availability + "rostered day off" / "annual leave" jobs).
 """
@@ -245,7 +245,8 @@ def leave_hours(avail, sm8, techs):
 
 def current_techs(sm8, daily_cost, today):
     """{uuid: factor} for techs on the team now (paid in the 2 weeks before the latest pay run),
-    owners excluded, trainees 0.7. Falls back to ServiceM8 activity if payroll isn't available."""
+    plus Max Horvath as a full-time tech, trainees 0.7. Falls back to ServiceM8 activity if payroll
+    isn't available."""
     uuid_of = staff_uuids(sm8)
     latest = max((d for v in (daily_cost or {}).values() for d in v), default=None)
     recent = {a.get("staff_uuid") for a in sm8["jobactivity"] if wr.is_active(a)
@@ -264,6 +265,9 @@ def current_techs(sm8, daily_cost, today):
         elif u not in recent:
             continue
         out[u] = ue.TRAINEE_FACTOR if group == "Tech: unqualified" else 1.0
+    for n in ue.OWNER_TECHS:                            # Max Horvath: counted as a full-time tech
+        if ue.norm_name(n) in uuid_of:
+            out[uuid_of[ue.norm_name(n)]] = 1.0
     return out
 
 

@@ -17,7 +17,7 @@ Run (from ~/wkt-reports):
 Lead, booking, retention and utilisation rules come from weekly_report.py (one source of truth).
 
 Definitions
-  Spend        Facebook: Meta Ads API. Google: the "WKT Google Ads Spend" sheet, written daily by a
+  Spend        Facebook: Meta Ads API, excluding "Job Ads" campaigns. Google: the "WKT Google Ads Spend" sheet, written daily by a
                Google Ads script. Both by day, ex GST.
   Leads        lead emails in admin@ (weekly_report rules), repeat enquiries within 30 days merged.
   CPL          spend / leads.
@@ -85,6 +85,7 @@ REACH_BEFORE_DAYS  = 1
 REACH_AFTER_DAYS   = 30
 DAY_REVENUE_TARGET = 1500                        # ex GST
 CHANNELS           = ["Facebook", "Google"]
+META_EXCLUDE_CAMPAIGNS = ("job ad",)              # Meta campaigns whose name contains this aren't customer ads
 RC_SERVER          = os.getenv("RC_SERVER_URL", "https://platform.ringcentral.com")
 RC_CACHE           = os.path.join(HERE, "rc_calls_cache.json")
 XERO_TOKENS        = os.path.join(HERE, "xero_tokens.json")
@@ -224,10 +225,10 @@ def meta_spend(since, until):
         return None
     acct = acct if acct.startswith("act_") else f"act_{acct}"
     url = f"https://graph.facebook.com/{os.getenv('META_API_VERSION', 'v23.0')}/{acct}/insights"
-    params = {"fields": "spend", "level": "account", "time_increment": 1, "limit": 500,
+    params = {"fields": "campaign_name,spend", "level": "campaign", "time_increment": 1, "limit": 500,
               "time_range": json.dumps({"since": since.isoformat(), "until": until.isoformat()}),
               "access_token": tok}
-    out = {}
+    out, skipped = {}, 0.0
     print("Fetching Meta spend...")
     while url:
         r = requests.get(url, params=params, timeout=60)
@@ -235,9 +236,14 @@ def meta_spend(since, until):
             sys.exit(f"Meta API error {r.status_code}: {r.text[:300]}")
         d = r.json()
         for row in d.get("data", []):
-            out[date.fromisoformat(row["date_start"])] = float(row.get("spend") or 0)
+            v = float(row.get("spend") or 0)
+            if any(w in (row.get("campaign_name") or "").lower() for w in META_EXCLUDE_CAMPAIGNS):
+                skipped += v                                  # recruitment ads, not customer leads
+                continue
+            day = date.fromisoformat(row["date_start"])
+            out[day] = out.get(day, 0.0) + v
         url, params = (d.get("paging") or {}).get("next"), None
-    print(f"  {len(out)} days, ${sum(out.values()):,.0f}")
+    print(f"  {len(out)} days, ${sum(out.values()):,.0f} (job ads excluded: ${skipped:,.0f})")
     return out
 
 

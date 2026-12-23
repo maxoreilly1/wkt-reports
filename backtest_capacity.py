@@ -5,17 +5,19 @@ Accuracy check for the 3-month tech demand forecast. READ-ONLY: changes nothing,
 
 For each of the last 6 complete months, it forecasts that month's tech job hours as if it were
 1, 2 and 3 months earlier (using only data from before then), and compares with the hours actually
-booked. Hours = scheduled job time in ServiceM8 (no drive gaps), techs only, Max Horvath excluded,
-leave jobs excluded.
+booked. Hours = scheduled job time in ServiceM8 (no drive gaps), all techs INCLUDING Max Horvath's
+jobs (demand the team must cover), leave jobs excluded.
 
 Forecast = A + B + C + D
-  A Returning customers = customers due (serviced 12 months earlier) x return rate x hours per
-    returning customer
-  B New from ads (per channel) = spend pace x leads per $ (season-adjusted) x throughput x hours per
-    booked lead (30 days). Facebook winter factor 0.5 for Jun-Sep, Google none.
+  A Returning customers = average monthly returning-customer hours over the last 3 full months
+  B New from ads (per channel) = leads from the spend curve (leads = a x spend^b, fitted on past
+    months) x throughput x hours per booked lead (30 days). Tested two ways: spend at the current
+    28-day pace, and the spend that actually happened.
   C Follow-ups (fixup / service call / warranty) = average of the last 3 months
   D Other (referrals, commercial, organic) = average of the last 3 months
+Judged on the TOTAL.
 """
+import math
 import os
 import sys
 from collections import defaultdict
@@ -65,7 +67,7 @@ def main():
     for group, shown, _, sm8_names in ue.STAFF:
         if group.startswith("Tech"):
             techs |= {uuid_of[ue.norm_name(n)] for n in sm8_names if ue.norm_name(n) in uuid_of}
-    techs -= {uuid_of.get(ue.norm_name(n)) for n in ue.OWNER_TECHS}
+    techs |= {uuid_of[ue.norm_name(n)] for n in ue.OWNER_TECHS if ue.norm_name(n) in uuid_of}   # Max's jobs count as demand
 
     jobs = {j["uuid"]: j for j in sm8["job"] if j.get("uuid")}
     text = lambda j: f"{j.get('job_description') or ''} {j.get('work_done_description') or ''}".lower()
@@ -124,23 +126,30 @@ def main():
         a = wr.add_months(mstart(m), -12)
         return {cu for cu, ds in done.items() if any(a <= d <= mend(a) for d in ds)}
 
+    def spend_curve(ch, T, min_spend=1000):
+        """leads = a x spend^b, least squares on log-log over full months before T. None if < 3 months."""
+        pts = []
+        m = date(2026, 1, 1)
+        while wr.add_months(m, 1) <= mstart(T):
+            sp_m = sum(v for d, v in spend[ch].items() if m <= d <= mend(m))
+            n = sum(1 for e in eps if e["channel"] == ch and m <= e["start"] <= mend(m))
+            if sp_m >= min_spend and n > 0:
+                pts.append((math.log(sp_m), math.log(n)))
+            m = wr.add_months(m, 1)
+        if len(pts) < 3:
+            return None
+        mx = sum(x for x, _ in pts) / len(pts)
+        my = sum(y for _, y in pts) / len(pts)
+        sxx = sum((x - mx) ** 2 for x, _ in pts)
+        b_ = sum((x - mx) * (y - my) for x, y in pts) / sxx if sxx else 1.0
+        b_ = min(max(b_, 0.2), 1.2)                    # keep the curve sensible on thin data
+        return math.exp(my - b_ * mx), b_
+
     def forecast(M, T, actual_spend=False):
         out = {}
-        # A
-        rates, n_due = [], 0
-        for k in range(4, 10):
-            X = wr.add_months(mstart(T), -k)
-            custs = due(X)
-            lo, hi = X - timedelta(days=30), wr.add_months(mend(X), 3)
-            ret = sum(1 for cu in custs if any(lo <= d <= hi and d < T for d in any_job_dates.get(cu, [])))
-            rates.append((ret, len(custs)))
-        rho = sum(r for r, _ in rates) / max(1, sum(n for _, n in rates))
-        win = (T - timedelta(days=90), T - timedelta(days=1))
-        ret_jobs = [ju for ju in first if cls[ju] == "A" and win[0] <= first[ju] <= win[1]]
-        ret_custs = {jobs[ju].get("company_uuid") for ju in ret_jobs}
-        h_ret = sum(sum(hours[ju].values()) for ju in ret_jobs) / max(1, len(ret_custs))
-        out["A"] = len(due(M)) * rho * h_ret
-        out["A_in"] = (len(due(M)), rho, h_ret)
+        # A: average returning-customer hours, last 3 full months
+        out["A"] = sum(actual(wr.add_months(mstart(T), -i), mend(wr.add_months(mstart(T), -i)), "A")
+                       for i in (1, 2, 3)) / 3
         # B
         b = 0.0
         for ch in ue.CHANNELS:
@@ -155,14 +164,14 @@ def main():
             if actual_spend:
                 m_spend = sum(v for d, v in sp.items() if mstart(M) <= d <= mend(M))
             out[f"spend_{ch}"] = m_spend
-            w0 = T - timedelta(days=56)
-            n_leads = sum(1 for e in eps if e["channel"] == ch and w0 <= e["start"] < T)
-            adj_spend = sum(sp.get(w0 + timedelta(days=i), 0) * season(ch, w0 + timedelta(days=i)) for i in range(56))
-            if not n_leads or not adj_spend:
-                out["B_note"] = f"no {ch} leads before {T}"
+            curve = spend_curve(ch, T)
+            if curve is None:
+                out["B_note"] = f"fewer than 3 months of {ch} spend + leads before {T}"
                 b = None
                 break
-            leads_m = m_spend * (n_leads / adj_spend) * season(ch, mstart(M))
+            a_, b_ = curve
+            out[f"curve_{ch}"] = curve
+            leads_m = a_ * m_spend ** b_ if m_spend > 0 else 0.0
             mat = [e for e in eps if e["channel"] == ch and T - timedelta(days=86) <= e["start"] < T - timedelta(days=30)]
             booked = [e for e in mat if e["booked"]]
             tp = len(booked) / max(1, len(mat))
@@ -183,10 +192,10 @@ def main():
 
     last_full = wr.add_months(mstart(today), -1)
     targets = [wr.add_months(last_full, -i) for i in range(MONTHS_BACK - 1, -1, -1)]
-    print("\nACCURACY CHECK: forecast vs actual tech job hours (Max Horvath excluded)\n")
-    print(f"{'Month':9}{'Ahead':>6}{'A fc/act':>15}{'B fc/act':>15}{'C fc/act':>15}{'D fc/act':>15}"
-          f"{'TOTAL fc':>10}{'ACTUAL':>8}{'ERROR':>8}")
-    errs = defaultdict(list)
+    print("\nACCURACY CHECK: forecast vs actual tech job hours (Max Horvath's jobs included)\n")
+    print(f"{'Month':9}{'Ahead':>6}{'A fc/act':>14}{'B fc/act':>14}{'C fc/act':>12}{'D fc/act':>14}"
+          f"{'TOTAL fc':>10}{'(act spend)':>12}{'ACTUAL':>8}{'ERR':>6}{'ERR act sp':>11}")
+    errs, errs2 = defaultdict(list), defaultdict(list)
     for M in targets:
         act = {k: actual(M, mend(M), k) for k in "ABCD"}
         tot_a = sum(act.values())
@@ -196,34 +205,29 @@ def main():
             if f.get("B") is None:
                 print(f"{M:%b %Y}  {h:>4}   n/a ({f.get('B_note')})")
                 continue
+            g = forecast(M, T, actual_spend=True)
             tot_f = f["A"] + f["B"] + f["C"] + f["D"]
-            err = (tot_f - tot_a) / tot_a if tot_a else 0
-            errs[h].append(abs(err))
-            cell = lambda k: f"{f[k]:>6.0f}/{act[k]:<6.0f}"
-            print(f"{M:%b %Y}  {h:>4}  {cell('A'):>14} {cell('B'):>14} {cell('C'):>14} {cell('D'):>14}"
-                  f"{tot_f:>10.0f}{tot_a:>8.0f}{err:>8.0%}")
-    print("\nAverage size of error by how far ahead:")
+            tot_g = g["A"] + g["B"] + g["C"] + g["D"]
+            e1 = (tot_f - tot_a) / tot_a if tot_a else 0
+            e2 = (tot_g - tot_a) / tot_a if tot_a else 0
+            errs[h].append(abs(e1))
+            errs2[h].append(abs(e2))
+            cell = lambda k, w: f"{f[k]:>5.0f}/{act[k]:<5.0f}".rjust(w)
+            print(f"{M:%b %Y}  {h:>4}{cell('A', 14)}{cell('B', 14)}{cell('C', 12)}{cell('D', 14)}"
+                  f"{tot_f:>10.0f}{tot_g:>12.0f}{tot_a:>8.0f}{e1:>6.0%}{e2:>11.0%}")
+    print("\nAverage size of error on the TOTAL (spend at current pace | spend that actually happened):")
     for h in (1, 2, 3):
         if errs[h]:
-            print(f"  {h} month(s) ahead: {sum(errs[h]) / len(errs[h]):.0%}  ({len(errs[h])} months)")
-
-    print("\nDETAIL (1 month ahead): what the forecast assumed vs what happened")
-    print(f"{'Month':9}{'Due':>6}{'Ret rate':>9}{'h/ret cust':>11}{'Act ret custs':>14}"
-          f"{'FB spend fc/act':>18}{'G spend fc/act':>17}{'B fc (act spend)':>18}{'B act':>7}")
-    for M in targets:
-        T = wr.add_months(M, -1)
-        f = forecast(M, T)
-        if f.get("B") is None:
-            continue
-        g = forecast(M, T, actual_spend=True)
-        n, rho, h_ret = f["A_in"]
-        act_ret = {jobs[ju].get("company_uuid") for ju, by in hours.items() if cls[ju] == "A"
-                   and any(mstart(M) <= d <= mend(M) for d in by)}
-        act_sp = {ch: sum(v for d, v in spend[ch].items() if mstart(M) <= d <= mend(M)) for ch in ue.CHANNELS}
-        print(f"{M:%b %Y}{n:>6}{rho:>9.0%}{h_ret:>11.1f}{len(act_ret):>14}"
-              f"{f['spend_Facebook']:>9.0f}/{act_sp['Facebook']:<8.0f}{f['spend_Google']:>8.0f}/{act_sp['Google']:<8.0f}"
-              f"{g['B']:>18.0f}{actual(M, mend(M), 'B'):>7.0f}")
-
+            print(f"  {h} month(s) ahead: {sum(errs[h]) / len(errs[h]):.0%} | "
+                  f"{sum(errs2[h]) / len(errs2[h]):.0%}  ({len(errs[h])} months)")
+    T = mstart(today)
+    print("\nSPEND CURVES (all full months to date): leads per month = a x spend^b")
+    for ch in ue.CHANNELS:
+        c = spend_curve(ch, T)
+        if c:
+            a_, b_ = c
+            pts = ", ".join(f"${s_/1000:.0f}k->{a_ * s_ ** b_:.0f}" for s_ in (5000, 10000, 20000, 30000))
+            print(f"  {ch}: b = {b_:.2f} (1.0 = no saturation). Leads at {pts}")
 
 if __name__ == "__main__":
     main()
